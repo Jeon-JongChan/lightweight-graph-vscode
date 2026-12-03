@@ -30,7 +30,7 @@ export class GraphIndex {
     constructor(workspaceRoot: string, extensionPath?: string) {
         this.workspaceRoot = workspaceRoot;
         this.cache = new GraphCache(workspaceRoot);
-        this.data = { version: '1.0', files: [], symbols: {}, relations: {}, extractedRelations: {} };
+        this.data = { version: '1.0', files: [], fileStamps: {}, parseErrorFiles: [], symbols: {}, relations: {}, extractedRelations: {} };
         this.extensionPath = extensionPath;
     }
 
@@ -42,13 +42,16 @@ export class GraphIndex {
             this.data = loaded;
             this.data.files ||= [...new Set([...Object.values(loaded.symbols).map(symbol => symbol.filePath),
                 ...Object.values(loaded.relations).map(relation => relation.sourceId.split('::')[0])])];
+            this.data.fileStamps ||= {};
+            this.parseErrorFiles = new Set(loaded.parseErrorFiles || []);
             this.trackedFiles = new Set(this.data.files);
             if (!loaded.extractedRelations) {
                 // 이전 캐시의 해석 결과를 원시 사실로 오인하지 않고 프로젝트 내부 소스에서 복원한다.
                 const files = new Set([...Object.values(loaded.symbols).map(symbol => symbol.filePath),
                     ...Object.values(loaded.relations).map(relation => relation.sourceId.split('::')[0])]);
-                this.data = { version: '1.0', files: [], symbols: {}, relations: {}, extractedRelations: {} };
+                this.data = { version: '1.0', files: [], fileStamps: {}, parseErrorFiles: [], symbols: {}, relations: {}, extractedRelations: {} };
                 this.trackedFiles.clear();
+                this.parseErrorFiles.clear();
                 const realRoot = fs.realpathSync(this.workspaceRoot);
                 for (const file of files) {
                     const relative = path.relative(realRoot, path.resolve(file));
@@ -62,19 +65,28 @@ export class GraphIndex {
         }
     }
 
+    /** 디스크의 파일 수정 시각과 크기가 기존 스냅샷과 일치하면 재파싱을 생략할 수 있는지 판별한다. */
+    public isFileUnchangedOnDisk(filePath: string, mtimeMs: number, size: number): boolean {
+        const stamp = this.data.fileStamps?.[filePath];
+        return Boolean(stamp && this.trackedFiles.has(filePath) && stamp.mtimeMs === mtimeMs && stamp.size === size);
+    }
+
     /** 파일을 파싱한 뒤 기존 항목을 교체하며 실패는 호출자에게 전달한다. */
-    public async updateFile(filePath: string, skipSave: boolean = false): Promise<void> {
+    public async updateFile(filePath: string, skipSave: boolean = false, precomputedStat?: { mtimeMs: number; size: number }): Promise<void> {
         const language = CodeParser.getLanguageFromFile(filePath);
         if (!language) return;
 
         try {
+            const stat = precomputedStat ?? await fs.promises.stat(filePath);
             // DMI는 PNG의 텍스트 메타데이터만 읽으며 바이너리 바이트를 손실 없이 전달한다.
             const content = await fs.promises.readFile(filePath, language === 'dmi' ? 'latin1' : 'utf-8');
-            // 현재 인스턴스에서 확인한 파일만 생략한다. 디스크 캐시의 신선도는 추정하지 않는다.
+            // 현재 인스턴스에서 확인한 파일만 생략한다. 디스크 캐시의 신선도는 스탬프로 별도 판별한다.
             if (this.indexedContents.get(filePath) === content) {
+                this.data.fileStamps ||= {};
+                this.data.fileStamps[filePath] = { mtimeMs: stat.mtimeMs, size: stat.size };
                 if (!skipSave) {
                     this.resolveRelations();
-                    await this.cache.save(this.data);
+                    await this.saveCache();
                 }
                 return;
             }
@@ -101,6 +113,8 @@ export class GraphIndex {
 
             this.removeFileEntries(filePath);
             this.data.files!.push(filePath);
+            this.data.fileStamps ||= {};
+            this.data.fileStamps[filePath] = { mtimeMs: stat.mtimeMs, size: stat.size };
             this.trackedFiles.add(filePath);
             if (entry.hasError) this.parseErrorFiles.add(filePath);
 
@@ -116,15 +130,53 @@ export class GraphIndex {
 
             if (!skipSave) {
                 this.resolveRelations();
-                await this.cache.save(this.data);
+                await this.saveCache();
             }
         } catch (error) {
             throw new Error(`파일 색인 실패: ${filePath}`, { cause: error });
         }
     }
 
-    /** 완성된 스냅샷을 저장한다. */
+    /** 삭제되었거나 무시 규칙에 새로 포함된 파일들의 항목을 단일 패스로 일괄 제거한다. */
+    public pruneRemovedFiles(presentFiles: Set<string>): number {
+        const removed = new Set<string>();
+        for (const file of this.trackedFiles) {
+            if (!presentFiles.has(file)) removed.add(file);
+        }
+        if (removed.size === 0) return 0;
+
+        for (const file of removed) {
+            this.trackedFiles.delete(file);
+            this.indexedContents.delete(file);
+            this.parseErrorFiles.delete(file);
+            if (this.data.fileStamps) delete this.data.fileStamps[file];
+        }
+        this.data.files = (this.data.files || []).filter(file => !removed.has(file));
+        for (const id in this.data.symbols) {
+            if (removed.has(this.data.symbols[id].filePath)) {
+                delete this.data.symbols[id];
+            }
+        }
+        for (const id in this.data.relations) {
+            const srcFile = this.data.relations[id].sourceId.split('::')[0];
+            if (removed.has(srcFile)) {
+                delete this.data.relations[id];
+            }
+        }
+        if (this.data.extractedRelations) {
+            for (const id in this.data.extractedRelations) {
+                const srcFile = this.data.extractedRelations[id].sourceId.split('::')[0];
+                if (removed.has(srcFile)) {
+                    delete this.data.extractedRelations[id];
+                }
+            }
+        }
+        return removed.size;
+    }
+
+    /** 완성된 스냅샷과 구문 경고 파일 목록을 저장한다. */
     public async saveCache(): Promise<void> {
+        this.data.parseErrorFiles = [...this.parseErrorFiles];
         await this.cache.save(this.data);
     }
 
@@ -141,6 +193,7 @@ export class GraphIndex {
         // 새 스냅샷에 처음 추가되는 파일은 기존 전체 그래프를 순회할 필요가 없다.
         if (!this.trackedFiles.has(filePath)) return;
         this.trackedFiles.delete(filePath);
+        if (this.data.fileStamps) delete this.data.fileStamps[filePath];
         this.data.files = this.data.files?.filter(file => file !== filePath) || [];
         this.parseErrorFiles.delete(filePath);
         for (const id in this.data.symbols) {
@@ -188,7 +241,7 @@ export class GraphIndex {
 
     /** 캐시를 빈 그래프로 초기화한다. */
     public async clear(): Promise<void> {
-        this.data = { version: '1.0', files: [], symbols: {}, relations: {}, extractedRelations: {} };
+        this.data = { version: '1.0', files: [], fileStamps: {}, parseErrorFiles: [], symbols: {}, relations: {}, extractedRelations: {} };
         this.parseErrorFiles.clear();
         this.indexedContents.clear();
         this.trackedFiles.clear();

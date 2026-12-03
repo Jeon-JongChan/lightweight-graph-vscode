@@ -13,6 +13,17 @@ function stripJsonc(raw: string): string {
     return withoutComments.replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (match, trailing) => trailing || match);
 }
 
+/** UNC 네트워크 경로 및 워크스페이스 루트 이탈 경로에 대한 파일시스템 프로브를 차단한다(GHSA-g6c9-j4vm-mwq4). */
+export function isSafePathWithinRoot(candidatePath: string, root: string): boolean {
+    if (!candidatePath) return false;
+    if (/^(\\\\|\/\/)/.test(candidatePath)) return false;
+    if (!root) return !path.isAbsolute(candidatePath);
+    const resolvedRoot = path.resolve(root);
+    const resolvedCandidate = path.resolve(resolvedRoot, candidatePath);
+    const rel = path.relative(resolvedRoot, resolvedCandidate);
+    return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
 /** Graphify extractors/resolution.py에 대응하는 로컬 임포트 해석 어댑터다. */
 export class ImportResolver {
     /** 프로젝트와 현재 심볼·관계 스냅샷을 연결한다. */
@@ -20,16 +31,25 @@ export class ImportResolver {
 
     /** 상대 extends의 순환을 막고 선언된 설정 디렉터리를 기준으로 별칭을 읽는다. */
     private loadTsConfigAliases(): { baseUrl: string | null; paths: Record<string, string[]> } {
-        /** 자식 옵션이 부모 옵션을 대체하되 상대 경로의 원래 기준은 보존한다. */
+        const workspaceRoot = this.workspaceRoot;
+        /** 자식 옵션이 부모 옵션을 대체하되 상대 경로의 원래 기준과 루트 경계를 보존한다. */
         function readConfig(configPath: string, seen = new Set<string>()): { baseUrl: string | null; paths: Record<string, string[]>; pathsBase: string } {
             if (seen.has(configPath)) throw new Error('설정 상속이 순환합니다.');
+            if (!isSafePathWithinRoot(configPath, workspaceRoot)) {
+                return { baseUrl: null, paths: {}, pathsBase: path.dirname(configPath) };
+            }
             seen.add(configPath);
             const parsed = JSON.parse(stripJsonc(fs.readFileSync(configPath, 'utf-8')));
             const directory = path.dirname(configPath);
+            let inherited: { baseUrl: string | null; paths: Record<string, string[]>; pathsBase: string } = { baseUrl: null, paths: {}, pathsBase: directory };
             // shortcut: 패키지 이름 extends는 해석하지 않는다. 패키지 설정 지원 시 Node 모듈 탐색을 추가한다.
-            const inherited = typeof parsed.extends === 'string' && parsed.extends.startsWith('.')
-                ? readConfig(path.resolve(directory, fs.existsSync(path.resolve(directory, parsed.extends)) ? parsed.extends : `${parsed.extends}.json`), seen)
-                : { baseUrl: null, paths: {}, pathsBase: directory };
+            if (typeof parsed.extends === 'string' && parsed.extends.startsWith('.')) {
+                const rawExt = path.resolve(directory, parsed.extends);
+                const extTarget = isSafePathWithinRoot(rawExt, workspaceRoot) && fs.existsSync(rawExt) ? rawExt : `${rawExt}.json`;
+                if (isSafePathWithinRoot(extTarget, workspaceRoot)) {
+                    inherited = readConfig(extTarget, seen);
+                }
+            }
             const co = parsed?.compilerOptions || {};
             return {
                 baseUrl: typeof co.baseUrl === 'string' ? path.resolve(directory, co.baseUrl) : inherited.baseUrl,
@@ -109,6 +129,7 @@ export class ImportResolver {
             candidates.push(...(analyzer?.getModuleCandidates(rel.sourceId, rel.targetId, this.workspaceRoot) || []));
 
             for (const candidate of candidates) {
+                if (!isSafePathWithinRoot(candidate, this.workspaceRoot)) continue;
                 if (knownFiles.has(candidate)) {
                     resolvedTargetId = candidate;
                     break;
@@ -144,6 +165,21 @@ export class ImportResolver {
                     }
                 }
                 if (resolvedTargetId) break;
+                // Graphify 0.9.121: 실제 구현 파일이 없을 때만 adjacent `.d.ts` / `index.d.ts` 선언 파일로 폴백한다.
+                if (analyzer?.family === 'script') {
+                    for (const declExt of ['.d.ts', '.d.mts', '.d.cts']) {
+                        if (knownFiles.has(candidate + declExt)) {
+                            resolvedTargetId = candidate + declExt;
+                            break;
+                        }
+                        const indexDecl = path.join(candidate, `index${declExt}`);
+                        if (knownFiles.has(indexDecl)) {
+                            resolvedTargetId = indexDecl;
+                            break;
+                        }
+                    }
+                    if (resolvedTargetId) break;
+                }
             }
 
             if (resolvedTargetId) {

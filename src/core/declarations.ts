@@ -67,8 +67,10 @@ export function lookupReceiverType(scope: string, rawReceiver: string | undefine
         return receiverTypes.get(`${scope.split('::')[0] || 'global'}::${rawReceiver}`) || 'member';
     while (true) {
         const key = `${scope}::${rawReceiver}`;
-        if (receiverTypes.has(key))
-            return receiverTypes.get(key);
+        if (receiverTypes.has(key)) {
+            const val = receiverTypes.get(key);
+            return val?.startsWith('alias::') ? 'member' : val;
+        }
         if (scope === 'global')
             break;
         scope = scope.includes('::') ? scope.slice(0, scope.lastIndexOf('::')) : 'global';

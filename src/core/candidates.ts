@@ -1,15 +1,31 @@
 import * as path from 'path';
 import { SymbolInfo } from '../common/types';
 
+/** 테스트 경로 판별 결과를 정규화 경로별로 메모이제이션해 반복 정규식 검사를 줄인다. */
+const testPathCache = new Map<string, boolean>();
+const TEST_DIR_NAMES = new Set(['test', 'tests', 'spec', 'specs', '__tests__', '.test']);
+const TEST_FILE_PATTERN = /^(test_.*|.*_test\..+|.*\.test\..+|.*\.spec\..+|.*_spec\..+|.*Tests?\.java|.*Tests\.cs)$/i;
+
 /** 경로가 테스트 디렉터리 또는 테스트 파일 명명 규칙에 해당하는지 판별한다. */
 function isTestPath(norm: string): boolean {
     if (!norm) return false;
+    const cached = testPathCache.get(norm);
+    if (cached !== undefined) return cached;
     const parts = norm.split('/');
-    if (parts.some(seg => ['test', 'tests', 'spec', 'specs', '__tests__', '.test'].includes(seg.toLowerCase()))) {
-        return true;
+    let result = false;
+    for (let i = 0; i < parts.length; i++) {
+        if (TEST_DIR_NAMES.has(parts[i].toLowerCase())) {
+            result = true;
+            break;
+        }
     }
-    const base = parts[parts.length - 1] || '';
-    return /^(test_.*|.*_test\..+|.*\.test\..+|.*\.spec\..+|.*_spec\..+|.*Tests?\.java|.*Tests\.cs)$/i.test(base);
+    if (!result) {
+        const base = parts[parts.length - 1] || '';
+        result = TEST_FILE_PATTERN.test(base);
+    }
+    if (testPathCache.size >= 20000) testPathCache.clear();
+    testPathCache.set(norm, result);
+    return result;
 }
 
 /** 다중 동명 심볼 후보를 비테스트 우선 규칙과 경로 근접도(같은 파일 -> 같은 폴더 -> 최장 공통 접두사)로 단일화한다. */
@@ -50,19 +66,28 @@ export function disambiguateCandidates(candidates: SymbolInfo[], callSiteFile: s
     if (sameDir.length === 1) return sameDir[0];
     if (sameDir.length > 1) return null;
 
+    // 전체 정렬 대신 단일 패스로 최상위 2개 공통 접두사 점수만 추적한다.
     const callParts = callDir.split('/');
-    const scored = survivors.map(c => {
+    let bestCand: SymbolInfo | null = null;
+    let bestCommon = 0;
+    let secondCommon = 0;
+    for (let s = 0; s < survivors.length; s++) {
+        const c = survivors[s];
         const parts = path.posix.dirname(files.get(c.id)!).split('/');
+        const limit = Math.min(callParts.length, parts.length);
         let common = 0;
-        for (let i = 0; i < Math.min(callParts.length, parts.length); i++) {
-            if (callParts[i] === parts[i]) common++;
-            else break;
+        while (common < limit && callParts[common] === parts[common]) common++;
+        if (common > bestCommon) {
+            secondCommon = bestCommon;
+            bestCommon = common;
+            bestCand = c;
+        } else if (common > secondCommon) {
+            secondCommon = common;
         }
-        return { cand: c, common };
-    }).sort((a, b) => b.common - a.common);
+    }
 
-    if (scored[0].common > 0 && (scored.length === 1 || scored[0].common > scored[1].common)) {
-        return scored[0].cand;
+    if (bestCand && bestCommon > 0 && bestCommon > secondCommon) {
+        return bestCand;
     }
     return null;
 }

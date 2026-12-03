@@ -2,7 +2,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { GraphData } from '../common/types';
-import { GraphCache } from './cache';
+import { GraphWorkspaceStore, writeFileAtomic } from './cache';
+import { CrossProjectLinkSummary } from './html-template';
+import { writeGraphHtmlBundle } from './html-export';
 
 /** 내보낼 그래프 노드의 표준 구조이다. */
 export interface ExportedNode {
@@ -69,6 +71,178 @@ export interface SurprisingConnection {
     reasons: string[];
 }
 
+/** 서브프로젝트 단위 구조 요약 정보이다. */
+export interface SubprojectSummary {
+    id: string;
+    name: string;
+    rootRel: string;
+    fileCount: number;
+    symbolCount: number;
+    nodeCount: number;
+    linkCount: number;
+    topHubs: string[];
+}
+
+/** 서브프로젝트 감지 결과 집합이다. */
+export interface SubprojectDetectionResult {
+    nodeToProject: Map<string, string>;
+    projectDefs: Map<string, { id: string; name: string; rootRel: string }>;
+}
+
+/** 서브프로젝트 경계를 판별하는 표준 매니페스트 파일명 목록이다. */
+const PROJECT_MANIFEST_FILES = new Set([
+    'package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts',
+    'pyproject.toml', 'Cargo.toml', 'go.mod', 'composer.json', 'Gemfile', 'CMakeLists.txt'
+]);
+
+/** 매니페스트 탐색에서 제외할 비소스·산출물 디렉터리 이름이다. */
+const NON_PROJECT_DIR_NAMES = new Set([
+    'node_modules', '.git', '.svn', '.tools', '.graphify', '.metadata',
+    'plugins', 'features', 'p2', '.m2', 'bin', 'target', 'build', 'dist', 'out'
+]);
+
+const AUTO_SPLIT_NODE_THRESHOLD = 3000;
+
+/** 상대 경로를 중복 없는 파일명용 ASCII 슬러그로 변환한다. */
+function createUniqueSlug(raw: string, used: Set<string>): string {
+    const base = raw
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || 'project';
+    let candidate = base;
+    let seq = 2;
+    while (used.has(candidate)) {
+        candidate = `${base}-${seq++}`;
+    }
+    used.add(candidate);
+    return candidate;
+}
+
+/** 경로에 비소스·IDE 플러그인·빌드 산출물 세그먼트가 포함되었는지 확인한다. */
+function hasNonProjectSegment(relDir: string): boolean {
+    if (!relDir) return false;
+    return relDir.split('/').some(seg => NON_PROJECT_DIR_NAMES.has(seg));
+}
+
+/** 파일명이 프로젝트 매니페스트인지 판별한다. */
+function isManifestFileName(fileName: string): boolean {
+    if (PROJECT_MANIFEST_FILES.has(fileName)) return true;
+    const lower = fileName.toLowerCase();
+    return lower.endsWith('.csproj') || lower.endsWith('.sln') || lower.endsWith('.fsproj') || lower.endsWith('.vbproj');
+}
+
+/** 색인된 파일 목록과 선택적 워크스페이스 루트에서 서브프로젝트 경계를 자동 감지한다. */
+export function detectSubprojects(
+    workspaceRoot: string,
+    projectTitle: string,
+    nodes: ExportedNode[]
+): SubprojectDetectionResult {
+    const sourceFiles = new Set<string>();
+    const candidateDirs = new Set<string>(['']);
+    const manifestDirs = new Set<string>();
+
+    for (const node of nodes) {
+        if (!node.source_file) continue;
+        sourceFiles.add(node.source_file);
+        const dir = path.posix.dirname(node.source_file);
+        const normDir = dir === '.' ? '' : dir;
+        if (isManifestFileName(path.posix.basename(node.source_file)) && !hasNonProjectSegment(normDir)) {
+            manifestDirs.add(normDir);
+        }
+        let cur = normDir;
+        while (true) {
+            if (!candidateDirs.has(cur)) candidateDirs.add(cur);
+            else if (cur !== '') break;
+            if (!cur) break;
+            const parent = path.posix.dirname(cur);
+            cur = parent === '.' ? '' : parent;
+        }
+    }
+
+    if (workspaceRoot && fs.existsSync(workspaceRoot)) {
+        for (const relDir of candidateDirs) {
+            if (manifestDirs.has(relDir) || hasNonProjectSegment(relDir)) continue;
+            const depth = relDir ? relDir.split('/').length : 0;
+            if (depth > 5) continue;
+            const absDir = relDir ? path.join(workspaceRoot, relDir) : workspaceRoot;
+            for (const manifestName of PROJECT_MANIFEST_FILES) {
+                if (fs.existsSync(path.join(absDir, manifestName))) {
+                    manifestDirs.add(relDir);
+                    break;
+                }
+            }
+        }
+    }
+
+    const subManifests = [...manifestDirs].filter(d => d !== '').sort((a, b) => b.length - a.length || a.localeCompare(b));
+    const rootHasManifest = manifestDirs.has('');
+    const topDirs = new Set<string>();
+    for (const sf of sourceFiles) {
+        const slash = sf.indexOf('/');
+        topDirs.add(slash >= 0 ? sf.slice(0, slash) : '');
+    }
+
+    const useTopLevelFallback = subManifests.length === 0 && !rootHasManifest && nodes.length > AUTO_SPLIT_NODE_THRESHOLD && topDirs.size > 1;
+    if (subManifests.length === 0 && !useTopLevelFallback) {
+        const singleId = 'main';
+        const defs = new Map<string, { id: string; name: string; rootRel: string }>([
+            [singleId, { id: singleId, name: projectTitle || 'project', rootRel: '' }]
+        ]);
+        const map = new Map<string, string>();
+        for (const node of nodes) {
+            if (node.source_file) map.set(node.id, singleId);
+        }
+        return { nodeToProject: map, projectDefs: defs };
+    }
+
+    const rawGroupByNode = new Map<string, string>();
+    const groupNodesCount = new Map<string, number>();
+    for (const node of nodes) {
+        if (!node.source_file) continue;
+        let groupKey: string;
+        if (subManifests.length > 0) {
+            const matched = subManifests.find(dir => node.source_file === dir || node.source_file.startsWith(`${dir}/`));
+            if (matched) groupKey = matched;
+            else {
+                const slash = node.source_file.indexOf('/');
+                groupKey = slash >= 0 ? node.source_file.slice(0, slash) : '';
+            }
+        } else {
+            const slash = node.source_file.indexOf('/');
+            groupKey = slash >= 0 ? node.source_file.slice(0, slash) : '';
+        }
+        rawGroupByNode.set(node.id, groupKey);
+        groupNodesCount.set(groupKey, (groupNodesCount.get(groupKey) || 0) + 1);
+    }
+
+    const uniqueKeys = [...groupNodesCount.keys()].sort((a, b) => (groupNodesCount.get(b) || 0) - (groupNodesCount.get(a) || 0) || a.localeCompare(b));
+    const baseNameCounts = new Map<string, number>();
+    for (const key of uniqueKeys) {
+        const base = key ? path.posix.basename(key) : (projectTitle || 'root');
+        baseNameCounts.set(base, (baseNameCounts.get(base) || 0) + 1);
+    }
+
+    const usedSlugs = new Set<string>();
+    const keyToSlug = new Map<string, string>();
+    const projectDefs = new Map<string, { id: string; name: string; rootRel: string }>();
+    for (const key of uniqueKeys) {
+        const base = key ? path.posix.basename(key) : (projectTitle || 'root');
+        const displayName = !key
+            ? `${projectTitle || 'root'} (루트)`
+            : (baseNameCounts.get(base) || 0) > 1 ? key : base;
+        const slug = createUniqueSlug(key || projectTitle || 'root', usedSlugs);
+        keyToSlug.set(key, slug);
+        projectDefs.set(slug, { id: slug, name: displayName, rootRel: key });
+    }
+
+    const nodeToProject = new Map<string, string>();
+    for (const [nodeId, key] of rawGroupByNode.entries()) {
+        nodeToProject.set(nodeId, keyToSlug.get(key)!);
+    }
+    return { nodeToProject, projectDefs };
+}
+
 /** 내부 식별자의 프로젝트 절대 경로를 모든 세그먼트에서 상대 경로로 바꾼다. */
 export function portableId(id: string, root: string): string {
     if (!root) return id.replace(/\\/g, '/');
@@ -81,9 +255,14 @@ export function portableId(id: string, root: string): string {
     }).join('::');
 }
 
-/** 검색과 비교를 위해 라벨을 소문자 정규화한다. */
+/** 검색과 비교를 위해 라벨을 소문자 정규화한다(ASCII 빠른 경로 + 한글 자모 NFC 재조합). */
 function normalizeLabel(label: string): string {
-    return label.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    for (let i = 0; i < label.length; i++) {
+        if (label.charCodeAt(i) > 0x7f) {
+            return label.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFC').toLowerCase().trim();
+        }
+    }
+    return label.toLowerCase().trim();
 }
 
 /** 대상 프로젝트의 현재 Git HEAD 커밋 해시를 구한다. */
@@ -106,6 +285,50 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
     const links: ExportedLink[] = [];
     const linkByTriple = new Map<string, ExportedLink>();
 
+    // 동일 파일 경로·식별자에 대한 path.relative 반복 호출을 메모이제이션해 대형 그래프 후처리를 가속한다.
+    const portableSegmentCache = new Map<string, string>();
+    const portableIdCache = new Map<string, string>();
+    const toPortable = (id: string): string => {
+        const hit = portableIdCache.get(id);
+        if (hit !== undefined) return hit;
+        let result: string;
+        if (!root) {
+            result = id.replace(/\\/g, '/');
+        } else if (!id.includes('::')) {
+            const segHit = portableSegmentCache.get(id);
+            if (segHit !== undefined) {
+                result = segHit;
+            } else {
+                if (path.isAbsolute(id)) {
+                    const rel = path.relative(root, id).split(path.sep).join('/');
+                    result = rel.startsWith('..') ? path.basename(id) : rel;
+                } else {
+                    result = id.replace(/\\/g, '/');
+                }
+                portableSegmentCache.set(id, result);
+            }
+        } else {
+            const parts = id.split('::');
+            for (let i = 0; i < parts.length; i++) {
+                const part = parts[i];
+                let mapped = portableSegmentCache.get(part);
+                if (mapped === undefined) {
+                    if (path.isAbsolute(part)) {
+                        const rel = path.relative(root, part).split(path.sep).join('/');
+                        mapped = rel.startsWith('..') ? path.basename(part) : rel;
+                    } else {
+                        mapped = part.replace(/\\/g, '/');
+                    }
+                    portableSegmentCache.set(part, mapped);
+                }
+                parts[i] = mapped;
+            }
+            result = parts.join('::');
+        }
+        portableIdCache.set(id, result);
+        return result;
+    };
+
     const addLink = (link: ExportedLink) => {
         const tripleKey = `${link.source}\0${link.target}\0${link.relation}`;
         const existing = linkByTriple.get(tripleKey);
@@ -122,16 +345,20 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         links.push(link);
     };
 
+    const symbolValues = Object.values(data.symbols);
+    const relationValues = Object.values(data.relations);
+
     // 1. 파일 수준 노드와 심볼 노드를 등록하고 구조적 포함(contains/method) 링크를 생성한다.
     const fileSet = new Set<string>();
-    for (const file of data.files || []) fileSet.add(portableId(file, root));
-    for (const symbol of Object.values(data.symbols)) {
-        fileSet.add(portableId(symbol.filePath, root));
+    for (const file of data.files || []) fileSet.add(toPortable(file));
+    for (const symbol of symbolValues) {
+        fileSet.add(toPortable(symbol.filePath));
     }
-    for (const rel of Object.values(data.relations)) {
-        const srcFile = rel.sourceId.split('::')[0];
+    for (const rel of relationValues) {
+        const sep = rel.sourceId.indexOf('::');
+        const srcFile = sep >= 0 ? rel.sourceId.slice(0, sep) : rel.sourceId;
         if (srcFile && !srcFile.startsWith('unknown')) {
-            fileSet.add(portableId(srcFile, root));
+            fileSet.add(toPortable(srcFile));
         }
     }
 
@@ -150,12 +377,15 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         });
     }
 
-    for (const symbol of Object.values(data.symbols)) {
-        const id = portableId(symbol.id, root);
-        const fileRel = portableId(symbol.filePath, root);
+    const symbolEntries: Array<{ id: string; fileRel: string; kind: string; line: number }> = new Array(symbolValues.length);
+    for (let i = 0; i < symbolValues.length; i++) {
+        const symbol = symbolValues[i];
+        const id = toPortable(symbol.id);
+        const fileRel = toPortable(symbol.filePath);
         const startLine = symbol.range.start.line + 1;
         const endLine = symbol.range.end.line + 1;
         const loc = endLine > startLine ? `L${startLine}-L${endLine}` : `L${startLine}`;
+        symbolEntries[i] = { id, fileRel, kind: symbol.kind, line: startLine };
         nodes.set(id, {
             id,
             label: symbol.name,
@@ -169,14 +399,14 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         });
     }
 
-    for (const symbol of Object.values(data.symbols)) {
-        const id = portableId(symbol.id, root);
-        const fileRel = portableId(symbol.filePath, root);
-        const parts = id.split('::');
-        const parentId = parts.length > 2 ? parts.slice(0, -1).join('::') : fileRel;
+    for (let i = 0; i < symbolEntries.length; i++) {
+        const { id, fileRel, kind, line } = symbolEntries[i];
+        const lastSep = id.lastIndexOf('::');
+        const firstSep = id.indexOf('::');
+        const parentId = lastSep > firstSep ? id.slice(0, lastSep) : fileRel;
         const ownerId = nodes.has(parentId) ? parentId : fileRel;
         if (nodes.has(ownerId) && ownerId !== id) {
-            const relType = ownerId !== fileRel && (symbol.kind === 'method' || symbol.kind === 'function') ? 'method' : 'contains';
+            const relType = ownerId !== fileRel && (kind === 'method' || kind === 'function') ? 'method' : 'contains';
             addLink({
                 source: ownerId,
                 target: id,
@@ -186,7 +416,7 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
                 confidence_score: 1.0,
                 certainty: 'EXTRACTED',
                 source_file: fileRel,
-                source_location: `L${symbol.range.start.line + 1}`
+                source_location: `L${line}`
             });
         }
     }
@@ -200,10 +430,11 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         reference: 'references'
     };
 
-    for (const relation of Object.values(data.relations)) {
-        const source = portableId(relation.sourceId, root);
-        const target = portableId(relation.targetId, root);
-        const srcFile = portableId(relation.sourceId.split('::')[0], root);
+    for (const relation of relationValues) {
+        const source = toPortable(relation.sourceId);
+        const target = toPortable(relation.targetId);
+        const sep = relation.sourceId.indexOf('::');
+        const srcFile = toPortable(sep >= 0 ? relation.sourceId.slice(0, sep) : relation.sourceId);
 
         if (!nodes.has(source)) {
             const label = source.split('::').pop() || source;
@@ -260,7 +491,7 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         addLink({
             source,
             target,
-            key: portableId(relation.id, root),
+            key: toPortable(relation.id),
             relation: relationNames[relation.kind] || relation.kind,
             confidence,
             confidence_score,
@@ -354,15 +585,19 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         list.push(id);
     }
 
-    // 커뮤니티마다 전체 링크를 반복 순회하지 않고 단일 패스로 내부 간선 수를 집계한다.
-    const internalEdgesByLabel = new Map<string, number>();
+    // 커뮤니티마다 전체 링크를 반복 순회하지 않고 단일 패스로 고유 무방향 내부 연결 쌍 수를 집계한다(Graphify 0.9.120).
+    const internalPairsByLabel = new Map<string, Set<string>>();
     for (const link of links) {
-        if (link.source !== link.target) {
-            const srcLabel = labels.get(link.source);
-            if (srcLabel !== undefined && srcLabel === labels.get(link.target)) {
-                internalEdgesByLabel.set(srcLabel, (internalEdgesByLabel.get(srcLabel) || 0) + 1);
-            }
+        if (link.source === link.target) continue;
+        const srcLabel = labels.get(link.source);
+        if (srcLabel === undefined || srcLabel !== labels.get(link.target)) continue;
+        let pairSet = internalPairsByLabel.get(srcLabel);
+        if (!pairSet) {
+            pairSet = new Set<string>();
+            internalPairsByLabel.set(srcLabel, pairSet);
         }
+        const pairKey = link.source < link.target ? `${link.source}\0${link.target}` : `${link.target}\0${link.source}`;
+        pairSet.add(pairKey);
     }
 
     const sortedGroups = [...groups.values()].sort((a, b) => b.length - a.length || a[0].localeCompare(b[0]));
@@ -370,7 +605,7 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
     const usedNames = new Map<string, number>();
 
     sortedGroups.forEach((memberIds, idx) => {
-        const internalEdges = memberIds.length > 0 ? (internalEdgesByLabel.get(labels.get(memberIds[0])!) || 0) : 0;
+        const internalEdges = memberIds.length > 0 ? (internalPairsByLabel.get(labels.get(memberIds[0])!)?.size || 0) : 0;
         const n = memberIds.length;
         const maxEdges = n <= 1 ? 1 : (n * (n - 1)) / 2;
         const cohesion = n <= 1 ? 1.0 : Math.min(1.0, Math.round((internalEdges / maxEdges) * 100) / 100);
@@ -511,6 +746,9 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         }
     }
 
+    // Graphify 0.9.123: 가장 짧은 순환부터 보고해 해결 우선순위를 명확히 한다.
+    importCycles.sort((a, b) => a.length - b.length || a.join('->').localeCompare(b.join('->')));
+
     // 7. 지식 공백(고립 심볼) 및 모호한 관계 목록, 추천 질문 생성
     const isolatedSymbols = [...nodes.values()]
         .filter(n => (n.kind === 'function' || n.kind === 'class') && !n.external && (semanticDegree.get(n.id) || 0) === 0)
@@ -541,6 +779,67 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
 
     const sortedNodes = [...nodes.values()].sort((a, b) => a.id.localeCompare(b.id));
     const sortedLinks = [...links].sort((a, b) => a.key.localeCompare(b.key));
+    const projectTitle = root ? path.basename(root) : 'workspace';
+    const subprojectDetection = detectSubprojects(root, projectTitle, sortedNodes);
+
+    // 8. 서브프로젝트별 파일·심볼·관계·교차 연결 요약을 단일 패스로 계산해 리포트·MCP·HTML이 공유한다.
+    const subNodeCounts = new Map<string, number>();
+    const subFileCounts = new Map<string, number>();
+    const subSymbolCounts = new Map<string, number>();
+    const subLinkCounts = new Map<string, number>();
+    const subTopNodes = new Map<string, ExportedNode[]>();
+    for (const projId of subprojectDetection.projectDefs.keys()) {
+        subNodeCounts.set(projId, 0);
+        subFileCounts.set(projId, 0);
+        subSymbolCounts.set(projId, 0);
+        subLinkCounts.set(projId, 0);
+        subTopNodes.set(projId, []);
+    }
+    for (const node of sortedNodes) {
+        const owner = subprojectDetection.nodeToProject.get(node.id);
+        if (!owner) continue;
+        subNodeCounts.set(owner, (subNodeCounts.get(owner) || 0) + 1);
+        if (node.kind === 'file') subFileCounts.set(owner, (subFileCounts.get(owner) || 0) + 1);
+        else if (node.kind !== 'reference' && !node.external) {
+            subSymbolCounts.set(owner, (subSymbolCounts.get(owner) || 0) + 1);
+            subTopNodes.get(owner)!.push(node);
+        }
+    }
+    const crossCountMap = new Map<string, number>();
+    for (const link of sortedLinks) {
+        const sp = subprojectDetection.nodeToProject.get(link.source);
+        const tp = subprojectDetection.nodeToProject.get(link.target);
+        if (sp) subLinkCounts.set(sp, (subLinkCounts.get(sp) || 0) + 1);
+        if (tp && tp !== sp) subLinkCounts.set(tp, (subLinkCounts.get(tp) || 0) + 1);
+        if (sp && tp && sp !== tp) {
+            const key = `${sp}\0${tp}`;
+            crossCountMap.set(key, (crossCountMap.get(key) || 0) + 1);
+        }
+    }
+    const subprojects: SubprojectSummary[] = [...subprojectDetection.projectDefs.values()]
+        .map(def => {
+            const hubs = (subTopNodes.get(def.id) || [])
+                .sort((a, b) => (semanticDegree.get(b.id) || 0) - (semanticDegree.get(a.id) || 0) || a.label.localeCompare(b.label))
+                .slice(0, 4)
+                .map(n => n.label);
+            return {
+                id: def.id,
+                name: def.name,
+                rootRel: def.rootRel,
+                fileCount: subFileCounts.get(def.id) || 0,
+                symbolCount: subSymbolCounts.get(def.id) || 0,
+                nodeCount: subNodeCounts.get(def.id) || 0,
+                linkCount: subLinkCounts.get(def.id) || 0,
+                topHubs: hubs
+            };
+        })
+        .sort((a, b) => b.nodeCount - a.nodeCount || a.name.localeCompare(b.name));
+    const crossProjectLinks: CrossProjectLinkSummary[] = [...crossCountMap.entries()]
+        .map(([pair, count]) => {
+            const [from, to] = pair.split('\0');
+            return { from, to, count };
+        })
+        .sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));
 
     return {
         nodes: sortedNodes,
@@ -551,254 +850,17 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
         importCycles,
         isolatedSymbols,
         ambiguousEdges,
-        suggestedQuestions
+        suggestedQuestions,
+        subprojects,
+        crossProjectLinks,
+        subprojectDetection
     };
-}
-
-/** 오프라인에서도 즉시 동작하는 대화형 그래프 시각화 HTML을 생성한다. */
-function generateGraphHtml(projectTitle: string, nodes: ExportedNode[], links: ExportedLink[], communities: CommunitySummary[]): string {
-    const title = projectTitle.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    const palette = ['#4f46e5', '#0891b2', '#059669', '#d97706', '#dc2626', '#7c3aed', '#db2777', '#2563eb', '#65a30d', '#ea580c'];
-    const payload = JSON.stringify({ projectTitle, nodes, links, communities, palette }).replace(/</g, '\\u003c');
-    return `<!DOCTYPE html>
-<html lang="ko">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${title} - 코드 그래프 시각화</title>
-<style>
-  :root { --bg: #0f172a; --panel: #1e293b; --text: #f8fafc; --muted: #94a3b8; --border: #334155; --accent: #38bdf8; }
-  body.light { --bg: #f8fafc; --panel: #ffffff; --text: #0f172a; --muted: #475569; --border: #cbd5e1; --accent: #0284c7; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-  header { background: var(--panel); border-bottom: 1px solid var(--border); padding: 10px 16px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; z-index: 2; }
-  header h1 { font-size: 15px; font-weight: 600; margin-right: 8px; }
-  input, select, button { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
-  button { cursor: pointer; }
-  button:hover { border-color: var(--accent); }
-  .stats { font-size: 12px; color: var(--muted); margin-left: auto; }
-  main { flex: 1; display: flex; position: relative; overflow: hidden; }
-  canvas { flex: 1; width: 100%; height: 100%; cursor: grab; }
-  canvas:active { cursor: grabbing; }
-  aside { width: 320px; background: var(--panel); border-left: 1px solid var(--border); padding: 14px; overflow-y: auto; font-size: 13px; display: flex; flex-direction: column; gap: 10px; }
-  aside h2 { font-size: 14px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
-  .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 11px; background: var(--bg); border: 1px solid var(--border); margin-right: 4px; }
-  ul { list-style: none; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
-  li { padding: 4px 6px; border-radius: 4px; background: var(--bg); font-family: monospace; font-size: 11px; word-break: break-all; cursor: pointer; }
-  li:hover { border-left: 2px solid var(--accent); }
-</style>
-</head>
-<body>
-<header>
-  <h1>${title} 코드 그래프</h1>
-  <input id="search" type="search" placeholder="심볼·파일 검색..." />
-  <select id="commFilter"><option value="all">전체 커뮤니티</option></select>
-  <select id="kindFilter">
-    <option value="all">전체 종류</option>
-    <option value="symbols">심볼만 (파일·스텁 제외)</option>
-    <option value="file">파일만</option>
-  </select>
-  <button id="resetBtn" type="button">화면 맞춤</button>
-  <button id="themeBtn" type="button">테마 전환</button>
-  <span class="stats" id="statsText"></span>
-</header>
-<main>
-  <canvas id="graphCanvas"></canvas>
-  <aside id="inspector">
-    <h2>노드 상세 정보</h2>
-    <div id="nodeDetails">노드를 클릭하거나 검색하면 상세 연결과 소스 위치를 표시합니다.</div>
-  </aside>
-</main>
-<script>
-const DATA = ${payload};
-const canvas = document.getElementById('graphCanvas');
-const ctx = canvas.getContext('2d');
-const searchInput = document.getElementById('search');
-const commFilter = document.getElementById('commFilter');
-const kindFilter = document.getElementById('kindFilter');
-const statsText = document.getElementById('statsText');
-const nodeDetails = document.getElementById('nodeDetails');
-
-DATA.communities.forEach(c => {
-  const opt = document.createElement('option');
-  opt.value = String(c.id);
-  opt.textContent = \`#\${c.id} \${c.name} (\${c.size})\`;
-  commFilter.appendChild(opt);
-});
-statsText.textContent = \`노드 \${DATA.nodes.length}개 · 관계 \${DATA.links.length}개 · 커뮤니티 \${DATA.communities.length}개\`;
-
-const degreeMap = new Map();
-DATA.links.forEach(l => {
-  degreeMap.set(l.source, (degreeMap.get(l.source) || 0) + 1);
-  degreeMap.set(l.target, (degreeMap.get(l.target) || 0) + 1);
-});
-
-const simNodes = DATA.nodes.map((n, idx) => {
-  const angle = (idx / Math.max(1, DATA.nodes.length)) * Math.PI * 2;
-  const radius = 80 + (n.community * 45) + (idx % 17) * 8;
-  return { ...n, x: Math.cos(angle) * radius, y: Math.sin(angle) * radius, vx: 0, vy: 0, deg: degreeMap.get(n.id) || 1 };
-});
-const nodeById = new Map(simNodes.map(n => [n.id, n]));
-const simLinks = DATA.links.map(l => ({ ...l, s: nodeById.get(l.source), t: nodeById.get(l.target) })).filter(l => l.s && l.t);
-
-let camX = 0, camY = 0, scale = 1, selectedNode = null, dragNode = null, isPanning = false, startX = 0, startY = 0;
-
-function isVisible(n) {
-  if (commFilter.value !== 'all' && String(n.community) !== commFilter.value) return false;
-  if (kindFilter.value === 'symbols' && (n.kind === 'file' || n.kind === 'reference' || n.external)) return false;
-  if (kindFilter.value === 'file' && n.kind !== 'file') return false;
-  const q = searchInput.value.trim().toLowerCase();
-  if (q && !n.label.toLowerCase().includes(q) && !n.id.toLowerCase().includes(q)) return false;
-  return true;
-}
-
-function stepPhysics() {
-  for (let iter = 0; iter < 50; iter++) {
-    for (let i = 0; i < simNodes.length; i++) {
-      const a = simNodes[i];
-      for (let j = i + 1; j < simNodes.length; j++) {
-        const b = simNodes[j];
-        const dx = b.x - a.x || 0.1, dy = b.y - a.y || 0.1;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < 90000) {
-          const f = 220 / Math.max(25, d2);
-          a.vx -= dx * f; a.vy -= dy * f;
-          b.vx += dx * f; b.vy += dy * f;
-        }
-      }
-    }
-    simLinks.forEach(l => {
-      const dx = l.t.x - l.s.x, dy = l.t.y - l.s.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const targetDist = l.relation === 'contains' ? 40 : 85;
-      const f = (dist - targetDist) * 0.015;
-      const fx = (dx / dist) * f, fy = (dy / dist) * f;
-      l.s.vx += fx; l.s.vy += fy;
-      l.t.vx -= fx; l.t.vy -= fy;
-    });
-    simNodes.forEach(n => {
-      n.x += Math.max(-12, Math.min(12, n.vx));
-      n.y += Math.max(-12, Math.min(12, n.vy));
-      n.vx *= 0.65; n.vy *= 0.65;
-    });
-  }
-}
-stepPhysics();
-
-function resize() {
-  canvas.width = canvas.clientWidth * window.devicePixelRatio;
-  canvas.height = canvas.clientHeight * window.devicePixelRatio;
-  draw();
-}
-window.addEventListener('resize', resize);
-
-function draw() {
-  const dpr = window.devicePixelRatio || 1;
-  ctx.save();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.translate(canvas.width / 2 + camX * dpr, canvas.height / 2 + camY * dpr);
-  ctx.scale(scale * dpr, scale * dpr);
-
-  const visibleSet = new Set(simNodes.filter(isVisible).map(n => n.id));
-  simLinks.forEach(l => {
-    if (!visibleSet.has(l.s.id) || !visibleSet.has(l.t.id)) return;
-    const highlight = selectedNode && (l.s.id === selectedNode.id || l.t.id === selectedNode.id);
-    ctx.beginPath();
-    ctx.moveTo(l.s.x, l.s.y);
-    ctx.lineTo(l.t.x, l.t.y);
-    ctx.strokeStyle = highlight ? '#38bdf8' : (l.confidence === 'AMBIGUOUS' ? 'rgba(244,63,94,0.45)' : 'rgba(148,163,184,0.28)');
-    ctx.lineWidth = highlight ? 2 : 1;
-    ctx.stroke();
-  });
-
-  simNodes.forEach(n => {
-    if (!visibleSet.has(n.id)) return;
-    const r = Math.min(16, 4.5 + Math.sqrt(n.deg) * 1.4);
-    ctx.beginPath();
-    ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = DATA.palette[n.community % DATA.palette.length];
-    ctx.fill();
-    if (selectedNode && selectedNode.id === n.id) {
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = '#38bdf8';
-      ctx.stroke();
-    }
-    ctx.fillStyle = document.body.classList.contains('light') ? '#0f172a' : '#e2e8f0';
-    ctx.font = '11px sans-serif';
-    ctx.fillText(n.label, n.x + r + 3, n.y + 3);
-  });
-  ctx.restore();
-}
-
-/** 소스 문자열이 HTML 태그 또는 관계 링크의 속성으로 해석되지 않게 한다. */
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-}
-
-function selectNode(n) {
-  selectedNode = n;
-  if (!n) {
-    nodeDetails.textContent = '노드를 클릭하거나 검색하면 상세 연결과 소스 위치를 표시합니다.';
-    draw();
-    return;
-  }
-  const outgoing = DATA.links.filter(l => l.source === n.id);
-  const incoming = DATA.links.filter(l => l.target === n.id);
-  nodeDetails.innerHTML = \`
-    <div><span class="badge">\${escapeHtml(n.kind)}</span><span class="badge">커뮤니티 #\${n.community}: \${escapeHtml(n.community_name)}</span></div>
-    <div style="margin-top:6px;font-weight:600;word-break:break-all;">\${escapeHtml(n.label)}</div>
-    <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all;">ID: \${escapeHtml(n.id)}</div>
-    <div style="font-size:11px;color:var(--muted);">위치: \${escapeHtml(n.source_file || '외부/미해결')} \${escapeHtml(n.source_location || '')}</div>
-    <h2 style="margin-top:10px;">나가는 관계 (\${outgoing.length})</h2>
-    <ul>\${outgoing.map(l => \`<li data-id="\${escapeHtml(l.target)}">[\${escapeHtml(l.relation)}] → \${escapeHtml(l.target)} (\${escapeHtml(l.confidence)})</li>\`).join('') || '<li>없음</li>'}</ul>
-    <h2 style="margin-top:10px;">들어오는 관계 (\${incoming.length})</h2>
-    <ul>\${incoming.map(l => \`<li data-id="\${escapeHtml(l.source)}">[\${escapeHtml(l.relation)}] ← \${escapeHtml(l.source)} (\${escapeHtml(l.confidence)})</li>\`).join('') || '<li>없음</li>'}</ul>
-  \`;
-  nodeDetails.querySelectorAll('li[data-id]').forEach(li => {
-    li.addEventListener('click', () => {
-      const target = nodeById.get(li.getAttribute('data-id'));
-      if (target) { camX = -target.x * scale; camY = -target.y * scale; selectNode(target); }
-    });
-  });
-  draw();
-}
-
-canvas.addEventListener('mousedown', e => {
-  const rect = canvas.getBoundingClientRect();
-  const wx = (e.clientX - rect.left - canvas.clientWidth / 2 - camX) / scale;
-  const wy = (e.clientY - rect.top - canvas.clientHeight / 2 - camY) / scale;
-  const hit = simNodes.filter(isVisible).find(n => Math.hypot(n.x - wx, n.y - wy) < 12);
-  if (hit) { dragNode = hit; selectNode(hit); }
-  else { isPanning = true; startX = e.clientX - camX; startY = e.clientY - camY; }
-});
-window.addEventListener('mousemove', e => {
-  if (dragNode) {
-    const rect = canvas.getBoundingClientRect();
-    dragNode.x = (e.clientX - rect.left - canvas.clientWidth / 2 - camX) / scale;
-    dragNode.y = (e.clientY - rect.top - canvas.clientHeight / 2 - camY) / scale;
-    draw();
-  } else if (isPanning) {
-    camX = e.clientX - startX; camY = e.clientY - startY; draw();
-  }
-});
-window.addEventListener('mouseup', () => { dragNode = null; isPanning = false; });
-canvas.addEventListener('wheel', e => {
-  e.preventDefault();
-  scale = Math.max(0.2, Math.min(4, scale * (e.deltaY < 0 ? 1.12 : 0.9)));
-  draw();
-}, { passive: false });
-[searchInput, commFilter, kindFilter].forEach(el => el.addEventListener('input', draw));
-document.getElementById('resetBtn').addEventListener('click', () => { camX = 0; camY = 0; scale = 1; draw(); });
-document.getElementById('themeBtn').addEventListener('click', () => { document.body.classList.toggle('light'); draw(); });
-resize();
-</script>
-</body>
-</html>`;
 }
 
 /** Graphify 호환 노드·링크 JSON, 상세 분석 리포트(GRAPH_REPORT.md), 대화형 시각화(graph.html)를 내보낸다. */
 export async function writeGraphExport(root: string, data: GraphData, parseErrorCount: number) {
-    const directory = path.dirname(new GraphCache(root).getCachePath());
+    const store = new GraphWorkspaceStore(root);
+    const paths = store.getPaths();
     const exported = buildExportedGraph(data, root);
     const commit = getGitCommit(root);
     const graphMeta: Record<string, unknown> = {
@@ -815,13 +877,38 @@ export async function writeGraphExport(root: string, data: GraphData, parseError
         hyperedges: []
     };
 
-    const extractedCount = exported.links.filter(l => l.confidence === 'EXTRACTED').length;
-    const inferredCount = exported.links.filter(l => l.confidence === 'INFERRED').length;
-    const ambiguousCount = exported.links.filter(l => l.confidence === 'AMBIGUOUS').length;
+    // 신뢰도 분포·점수 합계·파일 노드 수를 단일 패스로 집계한다(Graphify 0.9.121/0.9.125).
+    let extractedCount = 0;
+    let inferredCount = 0;
+    let ambiguousCount = 0;
+    let scoreSum = 0;
+    let validScores = 0;
+    for (const l of exported.links) {
+        if (l.confidence === 'EXTRACTED') extractedCount++;
+        else if (l.confidence === 'INFERRED') inferredCount++;
+        else if (l.confidence === 'AMBIGUOUS') ambiguousCount++;
+        if (Number.isFinite(l.confidence_score)) {
+            scoreSum += l.confidence_score;
+            validScores++;
+        }
+    }
+    const fileNodesCount = exported.nodes.filter(n => n.kind === 'file').length;
     const totalLinks = Math.max(1, exported.links.length);
-    const avgScore = exported.links.length
-        ? (exported.links.reduce((acc, l) => acc + l.confidence_score, 0) / exported.links.length).toFixed(2)
-        : '1.00';
+    const avgScore = validScores > 0 ? (scoreSum / validScores).toFixed(2) : '1.00';
+
+    const subprojectSection = exported.subprojects.length > 1 ? [
+        '## 서브프로젝트 개요 (Subprojects)',
+        '| 프로젝트 | 기준 경로 (`path_prefix`) | 파일 | 심볼 | 노드 | 관계 | 대표 허브 |',
+        '| --- | --- | ---: | ---: | ---: | ---: | --- |',
+        ...exported.subprojects.map(s =>
+            `| ${s.name} | \`${s.rootRel || '.'}\` | ${s.fileCount} | ${s.symbolCount} | ${s.nodeCount} | ${s.linkCount} | ${s.topHubs.map(h => `\`${h}\``).join(', ') || '-'} |`),
+        '',
+        ...(exported.crossProjectLinks.length ? [
+            '### 프로젝트 간 교차 의존성 (Cross-Project Links)',
+            ...exported.crossProjectLinks.slice(0, 15).map(c => `- \`${c.from}\` → \`${c.to}\`: ${c.count}건`),
+            ''
+        ] : [])
+    ] : [];
 
     const reportLines: string[] = [
         `# 프로젝트 코드 그래프 리포트 (${path.basename(root)})`,
@@ -830,15 +917,22 @@ export async function writeGraphExport(root: string, data: GraphData, parseError
         ...(commit ? [`- Git 커밋(built_at_commit): \`${commit}\``] : []),
         '',
         '## 요약',
-        `- 전체 노드: ${exported.nodes.length}개 (심볼 ${Object.keys(data.symbols).length}개, 파일 ${exported.nodes.filter(n => n.kind === 'file').length}개)`,
+        `- 전체 노드: ${exported.nodes.length}개 (심볼 ${Object.keys(data.symbols).length}개, 파일 ${fileNodesCount}개)`,
         `- 전체 관계(링크): ${exported.links.length}개`,
         `  - EXTRACTED (구문 직접 추출): ${extractedCount}개 (${Math.round((extractedCount / totalLinks) * 100)}%)`,
         `  - INFERRED (파일·임포트·수신자·이름 기반 해석): ${inferredCount}개 (${Math.round((inferredCount / totalLinks) * 100)}%)`,
         `  - AMBIGUOUS (미해결·다중 후보): ${ambiguousCount}개 (${Math.round((ambiguousCount / totalLinks) * 100)}%)`,
         `- 평균 관계 신뢰도 점수(confidence_score): ${avgScore}`,
         `- 탐지된 커뮤니티: ${exported.communities.length}개`,
+        `- 감지된 서브프로젝트: ${exported.subprojects.length}개`,
         `- 구문 오류 또는 부분 지원 문법 파일: ${parseErrorCount}개`,
         '',
+        '## AI 탐색 권장 순서',
+        '- 전체 파악: `get_project_overview` 또는 위 서브프로젝트 표에서 대상 `path_prefix`를 먼저 확정한다.',
+        '- 기능·영향 추적: `query_graph` / `get_god_nodes` / `get_impact` 호출 시 `path_prefix`·`exclude_paths`로 범위를 좁혀 응답 토큰을 절약한다.',
+        '- 의존성·순환 점검: `import_cycles`와 `shortest_path`로 결합 경로를 확인한 뒤 해당 파일만 읽는다.',
+        '',
+        ...subprojectSection,
         '## 핵심 추상화 (God Nodes)',
         ...(exported.godNodes.length
             ? exported.godNodes.slice(0, 10).map((g, idx) =>
@@ -853,7 +947,7 @@ export async function writeGraphExport(root: string, data: GraphData, parseError
         '',
         '## 순환 임포트 (Import Cycles)',
         ...(exported.importCycles.length
-            ? exported.importCycles.map(cycle => `- ${cycle.map(f => `\`${f}\``).join(' → ')}`)
+            ? exported.importCycles.slice(0, 20).map(cycle => `- ${cycle.map(f => `\`${f}\``).join(' → ')}`)
             : ['- 탐지된 파일 간 순환 임포트가 없습니다.']),
         '',
         '## 커뮤니티 (Communities)',
@@ -878,19 +972,23 @@ export async function writeGraphExport(root: string, data: GraphData, parseError
         ''
     ];
 
-    const graphPath = path.join(directory, 'graph.json');
-    const reportPath = path.join(directory, 'GRAPH_REPORT.md');
-    const htmlPath = path.join(directory, 'graph.html');
-    const htmlContent = generateGraphHtml(path.basename(root), exported.nodes, exported.links, exported.communities);
-
-    fs.mkdirSync(directory, { recursive: true });
-    for (const [file, content] of [
-        [graphPath, JSON.stringify(graph, null, 2)],
-        [reportPath, reportLines.join('\n')],
-        [htmlPath, htmlContent]
-    ] as const) {
-        await fs.promises.writeFile(`${file}.tmp`, content, 'utf8');
-        await fs.promises.rename(`${file}.tmp`, file);
-    }
-    return { graphPath, reportPath, htmlPath };
+    // 기계·도구 소비용 graph.json은 들여쓰기를 생략해 직렬화 시간과 파일 크기를 크게 줄인다.
+    await writeFileAtomic(paths.graphPath, JSON.stringify(graph));
+    await writeFileAtomic(paths.reportPath, reportLines.join('\n'));
+    const htmlBundle = await writeGraphHtmlBundle(
+        paths.outputDir,
+        path.basename(root),
+        root,
+        exported.nodes,
+        exported.links,
+        exported.communities,
+        exported.subprojectDetection
+    );
+    return {
+        graphPath: paths.graphPath,
+        reportPath: paths.reportPath,
+        htmlPath: htmlBundle.htmlPath,
+        htmlDataDir: htmlBundle.htmlDataDir,
+        projectsCount: htmlBundle.projectsCount
+    };
 }

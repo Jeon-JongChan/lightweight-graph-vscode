@@ -2,7 +2,10 @@ import * as path from 'path';
 import { Language, Position, Relation, SymbolInfo, SymbolKind } from '../../common/types';
 import { CodeParser } from '../parser';
 import languages from '../../common/languages.json';
-import { NodeDeclaration, declarationName, extractCleanType, lookupReceiverType, nodeRange, visitAst } from '../declarations';
+import { NodeDeclaration, declarationName, extractCleanType, lookupReceiverType, nodeRange } from '../declarations';
+
+/** 모든 언어 전략이 공유하는 기본 확장자 목록이다(인스턴스마다 재계산하지 않는다). */
+const ALL_LANGUAGE_EXTENSIONS: readonly string[] = Object.values(languages).flatMap(config => config.extensions);
 /** 한 파일에서 추출한 원시 사실과 구문 경고다. */
 export interface LanguageAnalysis {
     symbols: SymbolInfo[];
@@ -30,7 +33,10 @@ export interface LanguageAnalyzer {
 }
 /** 순회·결과 조립·AST 해제만 공유하고 구문 규칙은 언어 전략에 위임한다. */
 export abstract class AstLanguageAnalyzer implements LanguageAnalyzer {
-    public readonly importExtensions: readonly string[] = Object.values(languages).flatMap(config => config.extensions);
+    public readonly importExtensions: readonly string[] = ALL_LANGUAGE_EXTENSIONS;
+    // 동기 AST 순회 중 현재 방문 노드의 스코프를 O(1)로 제공해 WASM FFI 부모 체인 반복 탐색을 제거한다.
+    private activeScopeNode: any = null;
+    private activeScopeValue = '';
     /** 언어 문법과 교차 호출 계열·암묵적 수신자 정책을 지정한다. */
     constructor(protected readonly language: Language, public readonly family: string = language, public readonly implicitThis = false) { }
     /** 언어별 선언 규칙은 전략에서 반드시 구현한다. */
@@ -47,8 +53,9 @@ export abstract class AstLanguageAnalyzer implements LanguageAnalyzer {
         const relative = modulePath.replace(/^\.+/, '').split('.').filter(Boolean).join(path.sep);
         return relative ? [path.join(path.dirname(sourceFile), relative), path.join(root, relative)] : [];
     }
-    /** 선언과 호출에 같은 범위 규칙을 적용한다. */
+    /** 선언과 호출에 같은 범위 규칙을 적용한다(순회 중 현재 노드는 O(1) 스코프 캐시를 사용한다). */
     public getScope(node: any): string {
+        if (node === this.activeScopeNode) return this.activeScopeValue;
         const parts: string[] = [];
         for (let parent = node.parent; parent; parent = parent.parent) {
             const name = this.scopeName(parent);
@@ -56,6 +63,30 @@ export abstract class AstLanguageAnalyzer implements LanguageAnalyzer {
                 parts.unshift(name);
         }
         return parts.join('::');
+    }
+    /** 스코프 문자열을 하향 전파하며 AST를 순회해 매 노드마다 부모 체인을 거슬러 오르는 비용을 제거한다. */
+    protected visitWithScope(root: any, visit: (node: any) => void): void {
+        const walk = (node: any, scopeStr: string): void => {
+            const prevNode = this.activeScopeNode;
+            const prevScope = this.activeScopeValue;
+            this.activeScopeNode = node;
+            this.activeScopeValue = scopeStr;
+            try {
+                visit(node);
+            } finally {
+                this.activeScopeNode = prevNode;
+                this.activeScopeValue = prevScope;
+            }
+            const count = node.childCount;
+            if (count === 0) return;
+            const pushed = this.scopeName(node);
+            const childScope = pushed ? (scopeStr ? `${scopeStr}::${pushed}` : pushed) : scopeStr;
+            for (let i = 0; i < count; i++) {
+                const child = node.child(i);
+                if (child) walk(child, childScope);
+            }
+        };
+        walk(root, '');
     }
     /** 기본 문법 선택은 방언 전략에서 재정의할 수 있다. */
     protected parse(content: string, _filePath: string, parser: CodeParser): any { return parser.parse(content, this.language); }
@@ -69,7 +100,7 @@ export abstract class AstLanguageAnalyzer implements LanguageAnalyzer {
     /** 모든 언어가 동일한 심볼 ID와 위치 형식을 사용하게 한다. */
     public extractSymbols(tree: any, filePath: string): SymbolInfo[] {
         const symbols: SymbolInfo[] = [];
-        visitAst(tree.rootNode, node => {
+        this.visitWithScope(tree.rootNode, node => {
             const declaration = this.getDeclaration(node);
             if (!declaration?.name)
                 return;
@@ -82,14 +113,17 @@ export abstract class AstLanguageAnalyzer implements LanguageAnalyzer {
     /** 수신자 증거가 완성된 뒤 관계를 추출해 노드 순서 의존을 방지한다. */
     public extractRelations(tree: any, filePath: string): Relation[] {
         const receiverTypes = new Map<string, string>();
-        visitAst(tree.rootNode, node => {
+        this.visitWithScope(tree.rootNode, node => {
             this.collectReceiverTypes(node, receiverTypes);
             if (node.type === 'identifier' && ['parameters', 'formal_parameters'].includes(node.parent?.type)) {
                 receiverTypes.set((this.getScope(node) || 'global') + '::' + node.text, 'member');
             }
         });
         const relations: Relation[] = [];
-        visitAst(tree.rootNode, node => relations.push(...this.extractNodeRelations(node, filePath, receiverTypes)));
+        this.visitWithScope(tree.rootNode, node => {
+            const found = this.extractNodeRelations(node, filePath, receiverTypes);
+            for (let i = 0; i < found.length; i++) relations.push(found[i]);
+        });
         return relations;
     }
     /** 실패 시에도 WASM 트리를 해제하며 기존 스냅샷은 호출자가 보존한다. */
