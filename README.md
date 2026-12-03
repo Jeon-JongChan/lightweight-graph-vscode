@@ -81,9 +81,11 @@ VS Code 1.102 or newer is required for the extension. Install Node.js and npm to
 
    (Reload VS Code and open the project folder you want to index.)
 
-4. 상태 표시줄의 **Graph** 메뉴에서 **Build Graph**를 선택합니다. 변경을 자동 반영하려면 **Start Watch**를 선택합니다.
+4. 상태 표시줄 우측 하단의 **Graph** 버튼을 클릭해 빠른 실행 메뉴에서 **현재 프로젝트 그래프 생성·갱신**을 선택합니다. 변경을 자동 반영하려면 **실시간 감시(Watch) 시작**을 선택합니다.
 
-   (Choose **Build Graph** from the **Graph** status-bar menu. Choose **Start Watch** to apply changes automatically.)
+   (Click the **Graph** button in the bottom-right status bar and choose **Build/Update Graph** from the quick-actions menu. Choose **Start Watch** to apply changes automatically.)
+
+   ![Click the Graph status bar button to open the quick-actions menu](assets/quick-actions-guide.png)
 
 ### Configure an MCP client
 
@@ -186,19 +188,20 @@ Graphify 0.9.97의 코드 확장자 114개도 모두 판별합니다. 이는 확
 
 ## MCP Tools
 
-13개 MCP 도구는 선택적 `project_path` 인수를 받아 여러 프로젝트를 조회할 수 있습니다.
+14개 MCP 도구는 선택적 `project_path` 인수와 경로 범위 필터(`path_prefix`, `exclude_paths`), 응답 크기 상한(`max_chars`)을 지원하여 혼합·대형 프로젝트에서도 토큰 폭발 없이 조회할 수 있습니다.
 
-(The 13 MCP tools accept an optional `project_path` argument so you can query multiple projects.)
+(The 14 MCP tools accept an optional `project_path` argument, path scoping filters (`path_prefix`, `exclude_paths`), and response budget caps (`max_chars`) to query mixed and large projects cleanly.)
 
 | Tool | Description |
 | --- | --- |
-| `build_index` | 그래프, 리포트, HTML을 생성하거나 갱신합니다.<br>(Build or update the graph, report, and HTML view.)|
+| `build_index` | 그래프, 리포트, HTML 및 프로젝트별 청크를 생성하거나 갱신합니다.<br>(Build or update the graph, report, HTML view, and project chunks.)|
 | `get_index_status` | 색인 상태, 심볼 수, 지원 언어와 산출물 경로를 반환합니다.<br>(Return index status, symbol count, supported languages, and output paths.)|
-| `get_project_overview` | 파일, 심볼, 관계, 커뮤니티와 주요 심볼을 요약합니다.<br>(Summarize files, symbols, relations, communities, and central symbols.)|
-| `query_graph` | 검색 결과를 시작점으로 BFS/DFS 서브그래프를 탐색합니다.<br>(Explore a BFS/DFS subgraph starting from search results.)|
+| `get_project_overview` | 파일, 심볼, 관계, 커뮤니티, 순환 임포트, 감지된 서브프로젝트와 주요 심볼을 요약합니다.<br>(Summarize files, symbols, relations, communities, import cycles, detected subprojects, and central symbols.)|
+| `query_graph` | 검색 결과 또는 명시적 `seeds`를 시작점으로 BFS/DFS 서브그래프를 탐색합니다 (`path_prefix`/`exclude_paths`/`demote_docs` 지원).<br>(Explore a BFS/DFS subgraph starting from search results or explicit `seeds`, with `path_prefix`/`exclude_paths`/`demote_docs` support.)|
 | `shortest_path` | 두 심볼 또는 파일 사이의 최단 경로를 찾습니다.<br>(Find the shortest path between two symbols or files.)|
 | `get_god_nodes` | 연결이 많은 핵심 추상화 심볼을 조회합니다.<br>(List highly connected, central abstraction symbols.)|
 | `get_communities` | 모듈 커뮤니티, 응집도, 소속 노드를 조회합니다.<br>(Return module communities, cohesion, and member nodes.)|
+| `import_cycles` | 파일 간 순환 임포트를 최단 순환 우선으로 조회합니다.<br>(List file-level import cycles sorted shortest-first.)|
 | `search_symbols` | 이름 또는 ID 패턴으로 심볼을 검색하고 일치도순으로 정렬합니다.<br>(Search symbols by name or ID pattern, sorted by relevance.)|
 | `get_symbol_info` | 심볼의 상세 정보를 반환합니다.<br>(Return detailed information about a symbol.)|
 | `get_dependencies` | 심볼 또는 파일의 의존 관계를 반환합니다.<br>(Return dependencies for a symbol or file.)|
@@ -217,7 +220,8 @@ Graphify 0.9.97의 코드 확장자 114개도 모두 판별합니다. 이는 확
 | `graph-cache.json` | MCP 조회에 쓰이는 내부 심볼·관계 캐시입니다.<br>(Internal symbol and relation cache used by MCP tools.)|
 | `graph.json` | 파일과 심볼 노드, 관계 링크, 커뮤니티, 정규화 라벨, 신뢰도 가중치를 담은 그래프입니다.<br>(Graph containing file and symbol nodes, relation links, communities, normalized labels, and confidence weights.)|
 | `GRAPH_REPORT.md` | 핵심 추상화, 순환 임포트, 커뮤니티, 모호한 관계, 지식 공백과 추천 질문을 한국어로 요약합니다.<br>(Korean report covering central abstractions, import cycles, communities, ambiguous relations, knowledge gaps, and suggested questions.)|
-| `graph.html` | 검색, 커뮤니티 필터, 테마 전환과 소스 위치 탐색을 지원하는 오프라인 대화형 시각화입니다.<br>(Offline interactive visualization with search, community filters, theme switching, and source navigation.)|
+| `graph.html` | 허브 프로젝트 전환, 검색, 커뮤니티 필터, 테마 전환과 소스 위치 탐색을 지원하는 오프라인 대화형 시각화입니다. 같은 폴더의 `graph-data/` 청크와 함께 사용합니다.<br>(Offline interactive visualization with multi-project hub switching, search, community filters, theme switching, and source navigation. Keep `graph-data/` alongside `graph.html`.)|
+| `graph-data/*.js` | 프로젝트별 컴팩트 그래프 데이터 청크입니다. `graph.html`이 로컬 `file://` 환경에서도 선택한 프로젝트만 지연 로드합니다.<br>(Per-project compact graph chunks lazy-loaded by `graph.html` even over local `file://`.)|
 
 이 그래프는 Graphify와 유사한 노드·링크 개념을 사용하지만 ID와 스키마 버전은 다릅니다. 커뮤니티는 자체 라벨 전파 방식으로 계산하며 Graphify의 Leiden 결과와 같지 않습니다. 신뢰도 값은 해석 규칙의 가중치이며 정확도의 확률값이 아닙니다.
 
@@ -259,15 +263,6 @@ npm run package
 `npm run package`는 VS Code가 설치할 수 있는 VSIX 파일을 생성합니다. 언어 분석을 추가할 때는 `src/common/languages.json`에 문법과 확장자를 등록하고, `src/core/language/`에 AST 규칙을 구현한 뒤 `.build/.test/`에 선언·호출·임포트 반례를 추가하세요.
 
 (`npm run package` creates a VSIX file that VS Code can install. To add language analysis, register its grammar and extensions in `src/common/languages.json`, implement AST rules under `src/core/language/`, and add declaration, call, and import cases under `.build/.test/`.)
-
-## Marketplace 게시
-
-1. [Marketplace 게시자 관리](https://marketplace.visualstudio.com/manage)에서 Microsoft 계정으로 로그인하고 게시자를 만듭니다. 현재 `package.json`의 게시자 ID는 `lightweight`입니다. 다른 ID로 만들면 `publisher` 값을 변경한 후 패키지를 다시 생성하세요.
-2. `npm run compile`과 `npm run lint`를 실행한 뒤 `npm run package`로 `lightweight-graph-mcp-1.2.3.vsix`를 생성합니다. 시스템 Node.js가 없다면 저장소의 `.tools\\.build\\npm.cmd`를 `npm` 대신 사용할 수 있습니다.
-3. VS Code의 **Extensions: Install from VSIX…**로 설치하고 그래프 생성과 MCP 서버 연결을 확인합니다.
-4. 게시자 관리 화면에서 **New extension → Visual Studio Code**를 선택하고 VSIX를 업로드합니다. 이후 업데이트는 버전을 올려 새 VSIX를 업로드합니다.
-
-수동 업로드에는 CLI용 PAT가 필요하지 않습니다. 자세한 절차는 [VS Code 공식 게시 문서](https://code.visualstudio.com/api/working-with-extensions/publishing-extension)를 참고하세요. VS Code의 전역 연결 메뉴는 내장 런타임을 사용하므로 별도 Node.js가 필요하지 않습니다. Windows PowerShell을 통해 기존 MCP 항목을 현재 설치 경로로 갱신하고 원래 설정을 `.bak` 파일로 백업합니다. 확장을 업데이트하거나 설치 위치를 바꾼 뒤에는 전역 연결 메뉴를 다시 실행하고 연결된 클라이언트의 MCP 서버를 다시 시작하세요. 저장소에서 설정 명령을 직접 실행할 때는 Node.js가 필요합니다.
 
 ## License
 

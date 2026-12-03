@@ -93,7 +93,8 @@ export class WorkspaceManager {
             }, () => buildProjectIndex(root, this.context.extensionPath));
             this.lastState = result.parseErrorFiles.length ? '구문 경고' : '준비';
             this.updateStatus(this.isWatching() ? '감시 중' : this.lastState);
-            const message = `Graph MCP: ${result.filesIndexed}개 파일, ${result.symbolsCount}개 심볼 생성 완료. 건너뜀 ${result.filesSkipped}개, 구문 경고 ${result.parseErrorFiles.length}개.`;
+            const reuseInfo = result.filesReused > 0 ? ` (캐시 재사용 ${result.filesReused}개, 파싱 ${result.filesParsed}개)` : '';
+            const message = `Graph MCP: ${result.filesIndexed}개 파일${reuseInfo}, ${result.symbolsCount}개 심볼 생성 완료. 건너뜀 ${result.filesSkipped}개, 구문 경고 ${result.parseErrorFiles.length}개.`;
             if (result.parseErrorFiles.length) vscode.window.showWarningMessage(message);
             else vscode.window.showInformationMessage(message);
         } catch (error) {

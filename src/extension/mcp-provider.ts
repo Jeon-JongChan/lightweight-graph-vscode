@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { APP_VERSION } from '../common/config';
 
 /** 로컬 프로젝트마다 독립적인 MCP 서버 정의를 제공한다. */
 export class GraphMcpServerProvider implements vscode.McpServerDefinitionProvider {
@@ -20,7 +21,7 @@ export class GraphMcpServerProvider implements vscode.McpServerDefinitionProvide
         const script = path.join(this.context.extensionPath, 'dist', 'mcp', 'server.js');
         return folders.map(folder => new vscode.McpStdioServerDefinition(
             folders.length === 1 ? 'Lightweight Graph MCP' : `Lightweight Graph MCP — ${folder.name}`,
-            process.execPath, [script, folder.uri.fsPath], { ELECTRON_RUN_AS_NODE: '1' }, '1.0.1'));
+            process.execPath, [script, folder.uri.fsPath], { ELECTRON_RUN_AS_NODE: '1' }, APP_VERSION));
     }
     /** 이벤트 구독과 emitter를 해제한다. */
     public dispose(): void {

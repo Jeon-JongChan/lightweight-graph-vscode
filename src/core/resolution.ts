@@ -20,7 +20,7 @@ interface ResolutionContext {
     sourceFile: string;
     importedFiles: Set<string>;
     receiverTypes: SymbolInfo[];
-    binding: { filePath: string; name: string } | null;
+    binding: { filePath: string; name: string; bindingScope: string } | null;
     bindingCandidates: SymbolInfo[];
     implicitThis: boolean;
     language: Language | null;
@@ -83,6 +83,10 @@ function resolveLexical(context: ResolutionContext): ResolutionMatch | null {
         if (target && !(relation.kind === 'call' && !context.implicitThis && ['class', 'interface'].includes(data.symbols[scope]?.kind)) &&
             matchesSet.has(target)) {
             return { target, certainty: 'RESOLVED', score: 1 };
+        }
+        // 함수 내부 로컬 임포트(bindingScope !== sourceFile)가 있으면 그 바깥 모듈 레벨의 동명 정의를 가린다(Graphify 0.9.120).
+        if (context.binding && scope === context.binding.bindingScope && scope !== sourceFile) {
+            return null;
         }
         if (relation.kind === 'call' && context.implicitThis && ['class', 'interface'].includes(data.symbols[scope]?.kind)) {
             for (const base of context.ancestors(scope)) {
@@ -209,10 +213,13 @@ export class RelationResolver {
     }
 
     /** 함수 내부 임포트는 해당 함수와 자식 범위에서만 사용한다. */
-    private findBinding(scope: string, name: string): { filePath: string; name: string } | null {
+    private findBinding(scope: string, name: string): { filePath: string; name: string; bindingScope: string } | null {
         while (true) {
             const binding = this.bindingsByScope.get(scope)?.get(name);
-            if (binding) return this.findExport(binding.filePath, binding.name) || binding;
+            if (binding) {
+                const resolved = this.findExport(binding.filePath, binding.name) || binding;
+                return { ...resolved, bindingScope: scope };
+            }
             if (!scope.includes('::')) return null;
             scope = scope.slice(0, scope.lastIndexOf('::'));
         }
@@ -254,27 +261,42 @@ export class RelationResolver {
             ...relations.filter(rel => rel.kind === 'reference'),
             ...relations.filter(rel => rel.kind === 'call')
         ];
+        const fileLangCache = new Map<string, Language | null>();
+        const emptySymbolSet = new Set<SymbolInfo>();
+        const emptyFileSet = new Set<string>();
+
         for (const relation of ordered) {
             if (!relation.targetId.startsWith('unknown::')) continue;
-            const sourceFile = relation.sourceId.split('::')[0];
-            const sourceLanguage = CodeParser.getLanguageFromFile(sourceFile);
+            const sep = relation.sourceId.indexOf('::');
+            const sourceFile = sep >= 0 ? relation.sourceId.slice(0, sep) : relation.sourceId;
+            let sourceLanguage = fileLangCache.get(sourceFile);
+            if (sourceLanguage === undefined) {
+                sourceLanguage = CodeParser.getLanguageFromFile(sourceFile);
+                fileLangCache.set(sourceFile, sourceLanguage);
+            }
             const family = languageFamily(sourceLanguage);
-            const key = `${family}::${canonicalName(sourceLanguage,relation.targetId.slice('unknown::'.length))}`;
-            const matches = (this.byName.get(key) || []).filter(symbol => relation.kind !== 'call' ||
-                ['class', 'function', 'method'].includes(symbol.kind));
-            const matchesSet = new Set(matches);
+            const targetName = relation.targetId.slice('unknown::'.length);
+            const key = `${family}::${canonicalName(sourceLanguage, targetName)}`;
+            const rawMatches = this.byName.get(key);
+            const matches = rawMatches
+                ? (relation.kind === 'call' ? rawMatches.filter(symbol => ['class', 'function', 'method'].includes(symbol.kind)) : rawMatches)
+                : [];
+            const matchesSet = matches.length > 0 ? new Set(matches) : emptySymbolSet;
             const namespace = relation.receiver?.startsWith('namespace::') ? relation.receiver.slice('namespace::'.length) : null;
             let binding = !relation.lexicalBinding && (namespace || !relation.receiver)
-                ? this.findBinding(relation.sourceId, namespace || relation.targetId.slice('unknown::'.length)) : null;
-            if (namespace && binding?.name === '*') binding = this.findExport(binding.filePath, relation.targetId.slice('unknown::'.length)) || binding;
-            const bindingCandidates = binding ? (this.byName.get(`${family}::${canonicalName(sourceLanguage,binding.name === '*' ? relation.targetId.slice('unknown::'.length) : binding.name)}`) || [])
+                ? this.findBinding(relation.sourceId, namespace || targetName) : null;
+            if (namespace && binding?.name === '*') {
+                const exported = this.findExport(binding.filePath, targetName);
+                if (exported) binding = { ...exported, bindingScope: binding.bindingScope };
+            }
+            const bindingCandidates = binding ? (this.byName.get(`${family}::${canonicalName(sourceLanguage, binding.name === '*' ? targetName : binding.name)}`) || [])
                 .filter(symbol => symbol.filePath === binding.filePath && (relation.kind !== 'call' || ['class', 'function', 'method'].includes(symbol.kind))) : [];
             const typeBinding = relation.receiver && !namespace ? this.findBinding(relation.sourceId, relation.receiver) : null;
-            const receiverTypes = relation.receiver ? (this.byName.get(`${family}::${canonicalName(sourceLanguage,typeBinding?.name || relation.receiver)}`) || [])
+            const receiverTypes = relation.receiver ? (this.byName.get(`${family}::${canonicalName(sourceLanguage, typeBinding?.name || relation.receiver)}`) || [])
                 .filter(symbol => !typeBinding || symbol.filePath === typeBinding.filePath) : [];
             const context: ResolutionContext = {
-                relation, data: this.data, matches, matchesSet, sourceFile, binding, bindingCandidates, language:sourceLanguage,
-                importedFiles: this.importedByFile.get(sourceFile) || new Set<string>(), ancestors: this.ancestors,
+                relation, data: this.data, matches, matchesSet, sourceFile, binding, bindingCandidates, language: sourceLanguage,
+                importedFiles: this.importedByFile.get(sourceFile) || emptyFileSet, ancestors: this.ancestors,
                 receiverTypes,
                 // Java·C#·C++ 계열의 멤버 본문은 수신자 없이 같은 클래스의 메서드를 호출할 수 있다.
                 implicitThis: Boolean(sourceLanguage && getLanguageAnalyzer(sourceLanguage).implicitThis)
@@ -289,7 +311,7 @@ export class RelationResolver {
                 relation.certainty = found.certainty;
                 relation.confidenceScore = found.score;
                 if (['inherit', 'implement'].includes(relation.kind)) this.recordSupertype(relation);
-            } else if (relation.kind === 'reference' || relation.receiver || (relation.kind === 'call' && BUILTIN_CALL_NAMES.has(relation.targetId.slice('unknown::'.length)))) {
+            } else if (relation.kind === 'reference' || relation.receiver || (relation.kind === 'call' && BUILTIN_CALL_NAMES.has(targetName))) {
                 delete this.data.relations[relation.id];
             } else {
                 relation.certainty = 'UNRESOLVED';

@@ -42,9 +42,17 @@ export interface Relation {
     range?: Range; // Where the relationship is declared in the source code
 }
 
+/** 증분 색인 시 디스크 파일 변경 여부를 판별하는 최소 스탬프이다. */
+export interface FileStamp {
+    mtimeMs: number;
+    size: number;
+}
+
 export interface GraphData {
     version: string;
     files?: string[]; // 선언 없는 프로젝트·설정 파일도 실제 색인된 파일로 보존한다.
+    fileStamps?: Record<string, FileStamp>; // 파일별 mtimeMs·size 스탬프로 변경되지 않은 파일의 재파싱을 생략한다.
+    parseErrorFiles?: string[]; // 증분 재사용 시에도 구문 경고 파일 목록을 정확히 보존한다.
     symbols: Record<string, SymbolInfo>;
     relations: Record<string, Relation>;
     extractedRelations?: Record<string, Relation>; // 증분 갱신 시 다시 해석할 원시 AST 사실이다.

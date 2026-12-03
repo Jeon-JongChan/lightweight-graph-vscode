@@ -106,7 +106,12 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
                 resolvedType = extractCleanType(valNode.childForFieldName('constructor')?.text);
             }
             if (varName) {
-                receiverTypes.set(`${scope}::${varName}`, resolvedType || 'member');
+                const isConstAlias = node.parent?.type === 'lexical_declaration' &&
+                    node.parent.child(0)?.text === 'const' &&
+                    !typeNode &&
+                    valNode?.type === 'identifier' &&
+                    varName !== valNode.text;
+                receiverTypes.set(`${scope}::${varName}`, isConstAlias ? `alias::${valNode.text}` : (resolvedType || 'member'));
             }
         }
         else if (node.type === 'assignment_expression') {
@@ -144,6 +149,53 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
             if (defaultName) bindings[defaultName] = 'default';
         }
         return bindings;
+    }
+    /** 선언된 제네릭 타입 파라미터(`class Box<T>`, `function f<T>`)를 외부 타입 참조로 오인하지 않는다. */
+    private isEnclosingTypeParameter(node: any, typeName: string): boolean {
+        if (node.parent?.type === 'type_parameter') return true;
+        let cur = node.parent;
+        while (cur) {
+            const typeParams = cur.childForFieldName?.('type_parameters');
+            if (typeParams) {
+                for (const param of typeParams.namedChildren || []) {
+                    if (param.type !== 'type_parameter') continue;
+                    const paramName = (param.childForFieldName('name') ?? param.namedChildren?.find((c: any) => c.type === 'type_identifier'))?.text;
+                    if (paramName === typeName) return true;
+                }
+            }
+            cur = cur.parent;
+        }
+        return false;
+    }
+    /** `const log = debug; log()` 같은 순수 로컬 const 별칭 체인을 섀도잉을 존중해 추적한다. */
+    private resolveLocalAlias(scope: string, funcName: string, receiverTypes: Map<string, string>): { targetName: string; aliasScope?: string } {
+        let currentName = funcName;
+        let currentScope = scope;
+        let aliasScope: string | undefined;
+        const visited = new Set<string>([currentName]);
+        for (let hop = 0; hop < 4; hop++) {
+            let probe = currentScope;
+            let boundValue: string | undefined;
+            let boundAtScope: string | undefined;
+            while (true) {
+                const key = `${probe}::${currentName}`;
+                if (receiverTypes.has(key)) {
+                    boundValue = receiverTypes.get(key);
+                    boundAtScope = probe;
+                    break;
+                }
+                if (probe === 'global') break;
+                probe = probe.includes('::') ? probe.slice(0, probe.lastIndexOf('::')) : 'global';
+            }
+            if (!boundValue?.startsWith('alias::')) break;
+            const nextName = boundValue.slice('alias::'.length);
+            if (!nextName || visited.has(nextName)) break;
+            visited.add(nextName);
+            currentName = nextName;
+            currentScope = boundAtScope!;
+            aliasScope = boundAtScope;
+        }
+        return { targetName: currentName, aliasScope };
     }
     /** JS 계열의 생성자·호출·모듈·상속 관계를 추출한다. */
     protected extractNodeRelations(node: any, filePath: string, receiverTypes: Map<string, string>): Relation[] {
@@ -216,11 +268,24 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
                 }
                 // 멤버 이름만으로 내장 함수를 판별하면 사용자 정의 get/set/resolve 호출도 사라진다.
                 if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(funcName)) {
-                    const shadowScope = !receiver ? findLexicalBinding(callerName, funcName, receiverTypes) : undefined;
+                    let resolvedName = funcName;
+                    let shadowScope = !receiver ? findLexicalBinding(callerName, funcName, receiverTypes) : undefined;
+                    if (!receiver) {
+                        const aliased = this.resolveLocalAlias(callerName, funcName, receiverTypes);
+                        if (aliased.targetName !== funcName && aliased.aliasScope) {
+                            resolvedName = aliased.targetName;
+                            const outerScope = aliased.aliasScope.includes('::')
+                                ? aliased.aliasScope.slice(0, aliased.aliasScope.lastIndexOf('::'))
+                                : 'global';
+                            shadowScope = aliased.aliasScope === 'global'
+                                ? undefined
+                                : findLexicalBinding(outerScope, resolvedName, receiverTypes);
+                        }
+                    }
                     relations.push({
-                        id: `${filePath}::call::${callerName}->${funcName}@${node.startIndex}`,
+                        id: `${filePath}::call::${callerName}->${resolvedName}@${node.startIndex}`,
                         sourceId: `${filePath}::${callerName}`,
-                        targetId: `unknown::${funcName}`,
+                        targetId: `unknown::${resolvedName}`,
                         kind: 'call',
                         certainty: 'EXTRACTED',
                         ...(receiver ? { receiver } : {}),
@@ -318,7 +383,8 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
             const typeName = node.text.trim();
             const parentType = node.parent?.type || '';
             if (!BUILTIN_TYPE_NAMES.has(typeName) &&
-                !['class_declaration', 'interface_declaration', 'type_alias_declaration', 'extends_clause', 'implements_clause', 'extends_type_clause', 'class_heritage'].includes(parentType)) {
+                !['class_declaration', 'interface_declaration', 'type_alias_declaration', 'extends_clause', 'implements_clause', 'extends_type_clause', 'class_heritage', 'type_parameter'].includes(parentType) &&
+                !this.isEnclosingTypeParameter(node, typeName)) {
                 const callerName = (this.getScope(node) || 'global');
                 const callerShort = callerName.split('::').pop();
                 if (callerName !== 'global' && callerShort !== typeName) {
