@@ -433,6 +433,8 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
     for (const relation of relationValues) {
         const source = toPortable(relation.sourceId);
         const target = toPortable(relation.targetId);
+        // 원본 임포트 사실은 캐시에 유지하고 사용자 코드 투영에서 외부 모듈만 숨긴다.
+        if (data.includeExternal === false && relation.kind === 'import' && !nodes.has(target) && !target.startsWith('unknown::')) continue;
         const sep = relation.sourceId.indexOf('::');
         const srcFile = toPortable(sep >= 0 ? relation.sourceId.slice(0, sep) : relation.sourceId);
 

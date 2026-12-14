@@ -2,9 +2,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { GraphIndex } from '../storage/index';
 import { GraphWorkspaceStore } from '../storage/cache';
-import { DEFAULT_EXCLUDED_FOLDERS, MAX_FILE_SIZE_BYTES } from '../common/config';
+import { MAX_FILE_SIZE_BYTES } from '../common/config';
 import { CodeParser } from './parser';
 import { writeGraphExport } from '../storage/export';
+import { SourcePolicy } from './source-policy';
 
 /** `.graphifyignore`의 단일 무시 규칙을 표현한다. */
 interface IgnoreRule {
@@ -125,11 +126,13 @@ export async function buildProjectIndex(root: string, extensionPath: string) {
     if (!path.isAbsolute(root)) throw new Error('프로젝트 절대 경로가 필요합니다.');
     root = fs.realpathSync(root);
     return withIndexLock(root, async () => {
-        const index = new GraphIndex(root, extensionPath);
+        const policy = new SourcePolicy(root);
+        const index = new GraphIndex(root, extensionPath, policy);
         // 기존 디스크 캐시를 읽어 변경되지 않은 파일의 디스크 읽기·WASM 재파싱을 생략한다.
         await index.initialize(true);
-        const ignoreMatcher = loadIgnoreMatcher(root);
         const seenFiles = new Set<string>();
+        const excludedByReason: Record<string, number> = {};
+        const excludedSamples: Array<{ path: string; reason: string }> = [];
         let filesIndexed = 0;
         let filesParsed = 0;
         let filesReused = 0;
@@ -141,16 +144,16 @@ export async function buildProjectIndex(root: string, extensionPath: string) {
             for (const entry of entries) {
                 const file = path.join(directory, entry.name);
                 const relPosix = path.relative(root, file).split(path.sep).join('/');
+                const decision = policy.decide(file, entry.isDirectory());
+                if (!decision.included) {
+                    excludedByReason[decision.reason] = (excludedByReason[decision.reason] || 0) + 1;
+                    if (excludedSamples.length < 20) excludedSamples.push({ path: relPosix, reason: decision.reason });
+                    filesSkipped++;
+                    continue;
+                }
                 if (entry.isDirectory()) {
-                    if (DEFAULT_EXCLUDED_FOLDERS.includes(entry.name)) continue;
-                    // 부정 규칙(`!`)이 없는 경우 무시된 디렉터리 하위를 순회하지 않아 탐색 비용을 줄인다.
-                    if (!ignoreMatcher.hasNegations && ignoreMatcher.ignores(relPosix, true)) continue;
                     await visit(file);
                 } else if (entry.isFile() && CodeParser.getLanguageFromFile(file)) {
-                    if (ignoreMatcher.ignores(relPosix, false)) {
-                        filesSkipped++;
-                        continue;
-                    }
                     const stat = await fs.promises.stat(file);
                     if (stat.size > MAX_FILE_SIZE_BYTES) {
                         filesSkipped++;
@@ -190,6 +193,8 @@ export async function buildProjectIndex(root: string, extensionPath: string) {
                 filesReused,
                 filesRemoved,
                 filesSkipped,
+                excludedByReason,
+                excludedSamples,
                 parseErrorFiles,
                 symbolsCount: Object.keys(data.symbols).length,
                 relationsCount: Object.keys(data.relations).length,
@@ -212,7 +217,7 @@ export class ProjectWatcher {
     private currentRun: Promise<void> | null = null;
     private readonly debounceMs: number;
     private readonly realRoot: string;
-    private cachedIgnore: { mtimeMs: number; matcher: IgnoreMatcher } | null = null;
+    private sourcePolicy: SourcePolicy | null = null;
 
     /** 감시할 프로젝트 루트와 확장 자산 경로, 디바운스 옵션을 설정한다. */
     constructor(root: string, private readonly extensionPath: string, private readonly options: WatchOptions = {}) {
@@ -220,19 +225,10 @@ export class ProjectWatcher {
         this.debounceMs = options.debounceMs ?? 2500;
     }
 
-    /** `.graphifyignore`의 변경 시점을 확인해 최신 매처를 반환한다. */
-    private getIgnoreMatcher(): IgnoreMatcher {
-        const ignorePath = path.join(this.realRoot, '.graphifyignore');
-        let mtimeMs = -1;
-        try {
-            if (fs.existsSync(ignorePath)) mtimeMs = fs.statSync(ignorePath).mtimeMs;
-        } catch {
-            mtimeMs = -1;
-        }
-        if (!this.cachedIgnore || this.cachedIgnore.mtimeMs !== mtimeMs) {
-            this.cachedIgnore = { mtimeMs, matcher: loadIgnoreMatcher(this.realRoot) };
-        }
-        return this.cachedIgnore.matcher;
+    /** 무시·설정 파일이 바뀌면 공통 정책을 갱신해 빌드와 같은 범위를 사용한다. */
+    private getSourcePolicy(): SourcePolicy {
+        if (!this.sourcePolicy || !this.sourcePolicy.isCurrent()) this.sourcePolicy = new SourcePolicy(this.realRoot);
+        return this.sourcePolicy;
     }
 
     /** 색인 제외 경로를 걸러내고 소스·폴더·삭제된 경로의 변경을 판별한다. */
@@ -240,12 +236,12 @@ export class ProjectWatcher {
         const resolved = path.resolve(filePath);
         const rel = path.relative(this.realRoot, resolved);
         if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
-        const relPosix = rel.split(path.sep).join('/');
-        // `.graphifyignore` 자체가 수정되면 제외 규칙을 반영하기 위해 재색인한다.
-        if (relPosix === '.graphifyignore') return true;
-        const parts = rel.split(path.sep);
-        if (parts.some(part => DEFAULT_EXCLUDED_FOLDERS.includes(part))) {
-            return false;
+        const policy = this.getSourcePolicy();
+        // 하위 무시 파일의 생성·삭제도 재색인으로 전달한다.
+        if (policy.isPolicyFile(resolved)) {
+            if (path.dirname(resolved) !== this.realRoot && !policy.decide(path.dirname(resolved), true).included) return false;
+            this.sourcePolicy = null;
+            return true;
         }
         let isDir = false;
         let exists = true;
@@ -255,8 +251,7 @@ export class ProjectWatcher {
             exists = false;
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
         }
-        const matcher = this.getIgnoreMatcher();
-        if (matcher.ignores(relPosix, isDir)) return false;
+        if (!policy.decide(resolved, isDir).included) return false;
         if (CodeParser.getLanguageFromFile(resolved)) return true;
         // 삭제·이름 변경 뒤에는 확장자로 폴더를 구별할 수 없으므로 재색인한다.
         return isDir || !exists;

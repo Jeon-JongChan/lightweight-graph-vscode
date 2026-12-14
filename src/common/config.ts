@@ -12,7 +12,7 @@ function loadAppVersion(): string {
     } catch {
         // 번들 외부 실행 등 예외 상황에서만 기본 버전으로 폴백한다.
     }
-    return '1.2.4';
+    return '1.3.1';
 }
 
 export const APP_VERSION = loadAppVersion();

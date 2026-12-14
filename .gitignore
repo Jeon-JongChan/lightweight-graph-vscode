@@ -46,8 +46,9 @@ coverage/
 # Graphify 생성 데이터
 .tools/.graphify/
 
-# 로컬 테스트 작업물 및 생성 fixture
-.tools/.test/
+# 생성 fixture는 제외하고 소스 정책 회귀 검사는 버전 관리한다.
+.tools/.test/*
+!.tools/.test/source-policy.test.ts
 
 # 편집기 임시 파일
 .idea/

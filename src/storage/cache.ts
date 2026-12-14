@@ -165,6 +165,10 @@ export class GraphWorkspaceStore {
             const content = await fs.promises.readFile(activeFile, 'utf-8');
             const data = JSON.parse(content) as GraphData;
             if (data && data.version === '1.0' && data.symbols && data.relations &&
+                (data.extractionVersion === undefined || typeof data.extractionVersion === 'string') &&
+                (data.sourcePolicyFingerprint === undefined || typeof data.sourcePolicyFingerprint === 'string') &&
+                (data.sourcePolicyInputs === undefined || Array.isArray(data.sourcePolicyInputs) && data.sourcePolicyInputs.every(file => typeof file === 'string')) &&
+                (data.includeExternal === undefined || typeof data.includeExternal === 'boolean') &&
                 (data.files === undefined || Array.isArray(data.files) && data.files.every(file => typeof file === 'string')) &&
                 (data.parseErrorFiles === undefined || Array.isArray(data.parseErrorFiles) && data.parseErrorFiles.every(file => typeof file === 'string')) &&
                 (data.fileStamps === undefined || (typeof data.fileStamps === 'object' && data.fileStamps !== null && !Array.isArray(data.fileStamps) &&

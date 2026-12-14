@@ -6,6 +6,7 @@ import { GraphCache } from './cache';
 import { ImportResolver } from '../core/imports';
 import { RelationResolver } from '../core/resolution';
 import * as path from 'path';
+import { EXTRACTION_VERSION, filterGraphSources, SourcePolicy } from '../core/source-policy';
 
 /** 파일 내용이 변경되지 않았을 때 Tree-sitter WASM 재파싱을 건너뛰기 위한 프로세스 내 AST 캐시이다. */
 const rawAstCache = new Map<string, {
@@ -27,7 +28,7 @@ export class GraphIndex {
     private trackedFiles = new Set<string>();
 
     /** 프로젝트 캐시와 파서의 자산 경로를 설정한다. */
-    constructor(workspaceRoot: string, extensionPath?: string) {
+    constructor(workspaceRoot: string, extensionPath?: string, private readonly sourcePolicy = new SourcePolicy(workspaceRoot)) {
         this.workspaceRoot = workspaceRoot;
         this.cache = new GraphCache(workspaceRoot);
         this.data = { version: '1.0', files: [], fileStamps: {}, parseErrorFiles: [], symbols: {}, relations: {}, extractedRelations: {} };
@@ -37,7 +38,9 @@ export class GraphIndex {
     /** 파서를 준비하고 필요할 때 기존 스냅샷을 읽는다. */
     public async initialize(loadCache = true): Promise<void> {
         await this.parser.initialize(this.extensionPath, []);
-        const loaded = loadCache ? await this.cache.load() : null;
+        const cached = loadCache ? await this.cache.load() : null;
+        // 추출 규칙 변경은 파일 시각이 같아도 오래된 원시 사실의 재사용을 막는다.
+        const loaded = cached?.extractionVersion === EXTRACTION_VERSION ? filterGraphSources(cached, this.sourcePolicy) : null;
         if (loaded) {
             this.data = loaded;
             this.data.files ||= [...new Set([...Object.values(loaded.symbols).map(symbol => symbol.filePath),
@@ -56,6 +59,7 @@ export class GraphIndex {
                 for (const file of files) {
                     const relative = path.relative(realRoot, path.resolve(file));
                     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || !fs.existsSync(file)) continue;
+                    if (!this.sourcePolicy.decide(file).included) continue;
                     const realRelative = path.relative(realRoot, fs.realpathSync(file));
                     if (realRelative === '..' || realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) continue;
                     await this.updateFile(file, true);
@@ -73,6 +77,7 @@ export class GraphIndex {
 
     /** 파일을 파싱한 뒤 기존 항목을 교체하며 실패는 호출자에게 전달한다. */
     public async updateFile(filePath: string, skipSave: boolean = false, precomputedStat?: { mtimeMs: number; size: number }): Promise<void> {
+        if (!this.sourcePolicy.decide(filePath).included) return;
         const language = CodeParser.getLanguageFromFile(filePath);
         if (!language) return;
 
@@ -90,15 +95,16 @@ export class GraphIndex {
                 }
                 return;
             }
-            let entry = rawAstCache.get(filePath);
+            const astKey = `${EXTRACTION_VERSION}\0${filePath}`;
+            let entry = rawAstCache.get(astKey);
             if (entry && entry.content === content) {
                 // LRU 순서 유지를 위해 히트한 항목을 최신 위치로 갱신한다.
-                rawAstCache.delete(filePath);
-                rawAstCache.set(filePath, entry);
+                rawAstCache.delete(astKey);
+                rawAstCache.set(astKey, entry);
             } else {
                 await this.parser.initialize(this.extensionPath, [language]);
                 const { symbols, relations, hasError } = analyzeFile(language, content, filePath, this.parser);
-                if (rawAstCache.size >= 5000 && !rawAstCache.has(filePath)) {
+                if (rawAstCache.size >= 5000 && !rawAstCache.has(astKey)) {
                     const oldestKey = rawAstCache.keys().next().value;
                     if (oldestKey !== undefined) rawAstCache.delete(oldestKey);
                 }
@@ -108,7 +114,7 @@ export class GraphIndex {
                     symbols: symbols.map(s => ({ ...s })),
                     relations: relations.map(r => ({ ...r }))
                 };
-                rawAstCache.set(filePath, entry);
+                rawAstCache.set(astKey, entry);
             }
 
             this.removeFileEntries(filePath);
@@ -177,6 +183,10 @@ export class GraphIndex {
     /** 완성된 스냅샷과 구문 경고 파일 목록을 저장한다. */
     public async saveCache(): Promise<void> {
         this.data.parseErrorFiles = [...this.parseErrorFiles];
+        this.data.extractionVersion = EXTRACTION_VERSION;
+        this.data.sourcePolicyFingerprint = this.sourcePolicy.fingerprint();
+        this.data.sourcePolicyInputs = this.sourcePolicy.inputPaths();
+        this.data.includeExternal = this.sourcePolicy.includeExternal;
         await this.cache.save(this.data);
     }
 
@@ -231,6 +241,7 @@ export class GraphIndex {
 
     /** 현재 메모리의 그래프를 반환한다. */
     public getGraphData(): GraphData {
+        this.data.includeExternal = this.sourcePolicy.includeExternal;
         return this.data;
     }
 

@@ -235,12 +235,15 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
                     if (argument?.type === 'string') {
                         const argText = argument.text.slice(1, -1);
                         const resolvedPath = resolveImportPath(filePath, argText);
+                        const scope = this.getScope(node);
+                        const owner = scope ? `${filePath}::${scope}` : filePath;
                         relations.push({
-                            id: `${filePath}::import::${resolvedPath}`,
-                            sourceId: filePath,
+                            id: `${owner}::import::${resolvedPath}@${node.startIndex}`,
+                            sourceId: owner,
                             targetId: resolvedPath,
                             kind: 'import',
                             certainty: 'EXTRACTED',
+                            bindingScope: owner,
                             range
                         });
                         return relations;

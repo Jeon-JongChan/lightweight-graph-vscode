@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { Relation } from '../../common/types';
+import { Relation, SymbolInfo } from '../../common/types';
 import { AstLanguageAnalyzer, LanguageAnalyzer } from './base';
 import { NodeDeclaration, BUILTIN_CALL_NAMES, BUILTIN_TYPE_NAMES, EXTERNAL_RECEIVER_ROOTS, extractCleanType, findLexicalBinding, lookupReceiverType, nodeRange } from '../declarations';
 /** Python의 선언·렉시컬 범위·수신자·임포트·호출 규칙을 소유한다. */
@@ -7,6 +7,23 @@ export class PythonAnalyzer extends AstLanguageAnalyzer {
     public readonly importExtensions = ['.py'];
     /** Python 문법은 다른 언어와 독립된 호출 계열로 사용한다. */
     constructor() { super('python'); }
+    /** Graphify 0.9.128: overload 서명보다 실제 구현의 위치를 보존하며 서명만 있는 선언도 유지한다. */
+    public extractSymbols(tree: any, filePath: string): SymbolInfo[] {
+        const symbols = super.extractSymbols(tree, filePath);
+        const overloadLines = new Set<number>();
+        this.visitWithScope(tree.rootNode, node => {
+            if (node.type !== 'function_definition' || node.parent?.type !== 'decorated_definition') return;
+            if (node.parent.namedChildren.some((child: any) => child.type === 'decorator' && /^@(?:(?:typing|typing_extensions)\.)?overload\s*$/.test(child.text))) {
+                overloadLines.add(node.startPosition.row);
+            }
+        });
+        const preferred = new Map<string, SymbolInfo>();
+        for (const symbol of symbols) {
+            const current = preferred.get(symbol.id);
+            if (!current || !overloadLines.has(symbol.range.start.line)) preferred.set(symbol.id, symbol);
+        }
+        return [...preferred.values()];
+    }
     /** 상대 모듈의 점 개수와 절대 모듈의 루트 우선순위를 보존한다. */
     public getModuleCandidates(sourceFile: string, modulePath: string, root: string): string[] {
         if (modulePath.startsWith('.')) {

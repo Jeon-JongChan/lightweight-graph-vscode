@@ -3,7 +3,7 @@
   "publisher": "lightweight",
   "displayName": "Lightweight Graph MCP",
   "description": "Lightweight Code Graph MCP for VS Code, Antigravity & Codex",
-  "version": "1.2.4",
+  "version": "1.3.1",
   "icon": "assets/icon.png",
   "license": "MIT",
   "repository": {
@@ -95,6 +95,7 @@
     "@lumis-sh/wasm-pascal": "0.26.2",
     "@lumis-sh/wasm-systemverilog": "0.26.6",
     "@modelcontextprotocol/sdk": "^1.0.1",
+    "ignore": "7.0.14",
     "tree-sitter-wasm": "2.0.4",
     "tree-sitter-wasms": "^0.1.13",
     "web-tree-sitter": "0.25.10"

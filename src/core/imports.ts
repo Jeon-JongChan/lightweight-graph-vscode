@@ -89,6 +89,19 @@ export class ImportResolver {
             knownFiles.add(this.data.symbols[symId].filePath);
         }
 
+        // Graphify 0.9.126: 끊어진 paths 별칭 뒤에도 색인된 내부 워크스페이스 패키지를 찾는다.
+        const workspacePackages = new Map<string, Array<{ directory: string; manifest: Record<string, any> }>>();
+        for (const file of knownFiles) {
+            if (path.basename(file) !== 'package.json' || !isSafePathWithinRoot(file, this.workspaceRoot)) continue;
+            try {
+                const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+                if (typeof manifest.name !== 'string') continue;
+                const entries = workspacePackages.get(manifest.name) || [];
+                entries.push({ directory: path.dirname(file), manifest });
+                workspacePackages.set(manifest.name, entries);
+            } catch { /* 손상된 매니페스트는 패키지 해석 근거로 사용하지 않는다. */ }
+        }
+
         const exts = Object.values(languages).flatMap(config => config.extensions);
         const tsConfig = this.loadTsConfigAliases();
 
@@ -104,7 +117,8 @@ export class ImportResolver {
 
             let resolvedTargetId: string | null = null;
             const candidates = [rel.targetId];
-            const language = CodeParser.getLanguageFromFile(rel.sourceId);
+            const sourceFile = rel.sourceId.split('::')[0];
+            const language = CodeParser.getLanguageFromFile(sourceFile);
             const analyzer = language ? getLanguageAnalyzer(language) : null;
             const candidateExts = analyzer?.importExtensions || exts;
 
@@ -126,7 +140,31 @@ export class ImportResolver {
                 candidates.push(path.join(tsConfig.baseUrl, rel.targetId));
             }
 
-            candidates.push(...(analyzer?.getModuleCandidates(rel.sourceId, rel.targetId, this.workspaceRoot) || []));
+            candidates.push(...(analyzer?.getModuleCandidates(sourceFile, rel.targetId, this.workspaceRoot) || []));
+            if (analyzer?.family === 'script' && !path.isAbsolute(rel.targetId) && !rel.targetId.startsWith('.')) {
+                const parts = rel.targetId.split('/');
+                const packageName = parts.splice(0, rel.targetId.startsWith('@') ? 2 : 1).join('/');
+                const packages = workspacePackages.get(packageName);
+                // 동명 패키지가 여러 개면 순회 순서로 임의의 대상을 고르지 않는다.
+                if (packages?.length === 1) {
+                    const { directory, manifest } = packages[0];
+                    const subpath = parts.length ? `./${parts.join('/')}` : '.';
+                    const exports = manifest.exports;
+                    let entry = subpath === '.' && (typeof exports === 'string' || exports?.import || exports?.default || exports?.types)
+                        ? exports : exports?.[subpath];
+                    if (entry && typeof entry === 'object') entry = entry.import || entry.default || entry.types;
+                    if (typeof entry === 'string') candidates.push(path.resolve(directory, entry));
+                    else if (!exports) {
+                        if (parts.length) candidates.push(path.join(directory, ...parts));
+                        else {
+                            for (const key of ['module', 'main', 'types']) {
+                                if (typeof manifest[key] === 'string') candidates.push(path.resolve(directory, manifest[key]));
+                            }
+                            candidates.push(path.join(directory, 'src/index'), path.join(directory, 'index'));
+                        }
+                    }
+                }
+            }
 
             for (const candidate of candidates) {
                 if (!isSafePathWithinRoot(candidate, this.workspaceRoot)) continue;
@@ -188,7 +226,7 @@ export class ImportResolver {
                 rel.confidenceScore = 1.0;
 
                 const oldId = rel.id;
-                const position = rel.bindings && rel.range ? `@${rel.range.start.line}:${rel.range.start.character}` : '';
+                const position = rel.range ? `@${rel.range.start.line}:${rel.range.start.character}` : '';
                 const newId = `${rel.sourceId}::import::${resolvedTargetId}${position}`;
                 if (oldId !== newId) {
                     rel.id = newId;

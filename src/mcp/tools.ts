@@ -97,6 +97,7 @@ class IndexedGraphSnapshot {
     public readonly symbolCount: number;
     public readonly relationCount: number;
     public readonly filesList: string[];
+    public readonly fileSet: ReadonlySet<string>;
     public readonly symbolBySuffix = new Map<string, SymbolInfo>();
     public readonly symbolsByName = new Map<string, SymbolInfo[]>();
     public readonly membersByClass = new Map<string, string[]>();
@@ -148,6 +149,7 @@ class IndexedGraphSnapshot {
             }
         }
         this.filesList = [...fileSet];
+        this.fileSet = fileSet;
 
         const pushMap = (map: Map<string, Relation[]>, key: string, rel: Relation) => {
             const list = map.get(key);
@@ -394,9 +396,12 @@ export class GraphTools {
     private filterRelations(relations: Relation[], root: string, options?: QueryScopeOptions): Relation[] {
         const prefix = normalizeScopePrefix(options?.pathPrefix);
         const excludes = (options?.excludePaths || []).map(normalizeScopePrefix).filter(Boolean);
-        let filtered = relations;
+        const snapshot = this.getSnapshot();
+        let filtered = snapshot.data.includeExternal === false
+            ? relations.filter(relation => relation.kind !== 'import' || snapshot.fileSet.has(relation.targetId))
+            : relations;
         if (prefix || excludes.length > 0) {
-            filtered = relations.filter(rel => {
+            filtered = filtered.filter(rel => {
                 const srcFile = rel.sourceId.split('::')[0];
                 return this.fileInScope(srcFile, root, prefix, excludes);
             });

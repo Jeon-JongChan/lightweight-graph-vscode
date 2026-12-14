@@ -20,6 +20,7 @@ Lightweight Graph MCP는 포함된 Tree-sitter WASM 문법을 사용해 소스 �
 - [MCP Tools](#mcp-tools)
 - [Graph Outputs](#graph-outputs)
 - [Analysis Scope](#analysis-scope)
+  - [분석에서 제외할 폴더 지정](#분석에서-제외할-폴더-지정)
 - [Development](#development)
 - [License](#license)
 
@@ -86,6 +87,8 @@ VS Code 1.102 or newer is required for the extension. Install Node.js and npm to
    (Click the **Graph** button in the bottom-right status bar and choose **Build/Update Graph** from the quick-actions menu. Choose **Start Watch** to apply changes automatically.)
 
    ![Click the Graph status bar button to open the quick-actions menu](assets/quick-actions-guide.png)
+
+> **분석할 필요 없는 실행 환경·라이브러리 폴더가 있나요?** `.gitignore`는 자동으로 적용됩니다. 그래프 분석에서만 추가로 제외하려면 **분석 대상 프로젝트 루트에 `.graphifyignore`를 생성**하세요. [제외 규칙과 예시 보기](#분석에서-제외할-폴더-지정)
 
 ### Configure an MCP client
 
@@ -229,6 +232,65 @@ Graphify 0.9.97의 코드 확장자 114개도 모두 판별합니다. 이는 확
 
 ## Analysis Scope
 
+### 분석에서 제외할 폴더 지정
+
+> **`.graphifyignore`는 그래프 분석 전용 제외 파일입니다.** Git 설정을 바꾸지 않고 설치된 실행 환경, 외부 라이브러리, 생성 파일을 분석에서 뺄 수 있습니다. **이 확장 저장소가 아니라 실제 분석할 프로젝트 루트에 생성하세요.** 기본 제외 규칙과 `.gitignore`만으로 충분하다면 만들 필요가 없습니다.
+
+`.gitignore`와 같은 패턴 문법으로 작성합니다. 다음은 필요에 따라 선택해서 추가하는 예시이며, 이 목록이 모두 자동 제외된다는 뜻은 아닙니다.
+
+```gitignore
+# 하위 경로에 있는 같은 이름의 폴더도 제외
+node24/
+.nuxt/
+.svelte-kit/
+.angular/
+
+# 이 파일이 있는 위치를 기준으로 특정 경로만 제외
+/tools/node-runtime/
+/public/vendor/
+```
+
+**적용 범위:** 분석 루트와 그 하위 디렉터리의 `.gitignore`·`.graphifyignore`를 읽습니다. **분석 루트보다 위에 있는 파일은 읽지 않습니다.** 예를 들어 `Nkami` 전체를 분석할 때는 `Nkami/.graphifyignore`가 적용되지만, `Nkami/SMDP_RESEARCH_WEB`만 분석하면 해당 하위 프로젝트에도 필요한 규칙을 두어야 합니다. 선행 `/` 없는 다중 세그먼트 패턴은 하위 프로젝트에도 적용됩니다.
+
+**Git 추적 파일의 차이:** Git이 이미 추적하는 파일은 `.gitignore`에 있어도 분석에 포함될 수 있습니다. 반면 `.graphifyignore`는 Git 추적 여부와 관계없이 적용되며, 기본 의존성 제외 규칙도 계속 적용됩니다. `.graphifyconfig.json`의 명시적 `include`로는 무시 규칙의 예외를 지정할 수 있습니다.
+
+`!`로 파일을 다시 포함할 때는 부모 디렉터리를 통째로 제외하지 마세요. 예를 들어 `/public/vendor/*` 다음 줄에 `!/public/vendor/our-wrapper.js`를 쓰면 직접 작성한 파일을 보존할 수 있습니다. `/public/vendor/`로 부모 자체를 제외하면 파일의 `!` 규칙만으로 복구할 수 없습니다.
+
+**규칙을 수정한 뒤에는 Graph 메뉴의 ‘현재 프로젝트 그래프 생성·갱신’ 또는 CLI `build`를 다시 실행하세요.** 이미 저장된 HTML·리포트는 다시 생성해야 변경된 제외 범위가 반영됩니다.
+
+### 사용자 소스와 외부 코드
+
+1.3.0부터 전체 색인·Watch·기존 캐시 조회는 공통 소스 정책을 사용합니다. 중첩 `node_modules`, Python 가상환경, Maven·Gradle 캐시, `vendor`, `third_party` 등의 의존성 영역을 제외합니다. JDK·Tomcat·Eclipse 기반 IDE는 식별 파일과 배포 구조를 함께 확인합니다. IDE 안에 함께 배치된 사용자 프로젝트는 유지합니다. Unity의 생성 영역과 NuGet 설치·복원 영역도 구조를 확인해 제외합니다.
+
+1.3.1부터 `vendor`는 해당 부모의 Composer·Go·Ruby·Cargo 매니페스트 또는 `vendor/modules.txt`가 있을 때 설치 영역으로 판정합니다. Java 업무 도메인의 `device/vendor`처럼 이름이 같은 사용자 코드는 유지합니다. 확인된 Eclipse 배포판 루트의 저장소 메타데이터·라이선스·로그도 제외합니다.
+
+Highcharts·jQuery·Bootstrap·Lodash·Moment·D3·Vue·React·Chart.js 등의 복사 배포본은 정확한 파일명과 제품 헤더가 함께 일치할 때 제외합니다. 헤더는 최대 8KiB만 읽습니다. `lib`, `plugins`, `packages`, `public` 전체나 라이브러리를 호출하는 사용자 컴포넌트를 이름만으로 제외하지 않습니다. 이름·헤더가 바뀐 복사본은 명시적 규칙이 필요할 수 있습니다.
+
+프로젝트 루트의 선택적 `.graphifyconfig.json`으로 예외를 지정할 수 있습니다.
+
+```json
+{
+  "include": ["vendor/owned/**"],
+  "exclude": ["generated/**"],
+  "includeExternal": false
+}
+```
+
+| 설정 | 동작 |
+| --- | --- |
+| `sourceRoots` | 프로젝트 내부의 상대 디렉터리 배열로 분석 범위를 제한합니다. 생략하면 전체 프로젝트를 사용합니다. 직접 개발하는 라이브러리·SDK 루트를 지정하면 해당 배포본 판정을 건너뛰며 그 아래의 추가 의존성 폴더는 계속 제외합니다. |
+| `include` | Git 방식 패턴 배열로 기본 의존성·무시 규칙의 예외를 지정합니다. 내부 산출물·루트 이탈·심볼릭 링크는 허용하지 않습니다. |
+| `exclude` | Git 방식 패턴 배열로 명시적으로 제외합니다. `include`보다 우선합니다. |
+| `includeExternal` | 기본값은 `false`입니다. 소스 없는 외부 임포트 모듈의 HTML·MCP 표시를 제어합니다. 원본 임포트 사실은 캐시에 유지합니다. |
+
+파일 판정 순서는 경계·내부 산출물 검사 → 명시적 제외 → 소스 루트 범위 → 명시적 포함 → 기본 의존성·배포 구조 → 그래프·Git 무시 규칙 → 복사 라이브러리 헤더입니다. 빌드 결과의 `excludedByReason`은 제외된 파일 또는 가지치기한 디렉터리 수이며 하위 파일 전체 개수가 아닙니다. `excludedSamples`는 최대 20개 경로와 사유를 반환합니다.
+
+기존 캐시를 읽을 때도 새 정책으로 파일 소유권과 관계를 재검증합니다. 추출기 버전이 바뀌면 다음 빌드에서 재파싱하며, `status`의 `needsRebuild`로 재생성이 필요한지 확인할 수 있습니다. 이미 저장된 HTML·리포트에 적용하려면 `build`를 다시 실행해야 합니다.
+
+### Graphify 변경 반영 범위
+
+Graphify 공개 릴리스 `0.9.126`~`0.9.128`을 비교해 내부 워크스페이스 패키지 폴백, 중첩 `require()`의 소유 함수·위치 보존, Python `@overload` 구현 위치 선택, 추출기 캐시 버전 무효화를 반영했습니다. `def <name>`과 `outline <file>` CLI는 기존 조회 인덱스로 짧은 `file:line` 결과를 제공합니다. 업스트림 전체 언어 해석기나 Python 성능 구현과의 완전한 기능 일치를 의미하지 않습니다.
+
 분석기는 AST와 정적 구조를 기반으로 관계를 추출합니다. 컴파일러의 완전한 타입 검사, 모든 동적 디스패치, 재할당 흐름을 대체하지 않습니다.
 
 (Analyzers extract relations from ASTs and static structure. They do not replace full compiler type checking, complete dynamic-dispatch analysis, or reassignment-flow analysis.)
@@ -260,9 +322,7 @@ npm run bundle
 npm run package
 ```
 
-`npm run package`는 VS Code가 설치할 수 있는 VSIX 파일을 생성합니다. 언어 분석을 추가할 때는 `src/common/languages.json`에 문법과 확장자를 등록하고, `src/core/language/`에 AST 규칙을 구현한 뒤 `.build/.test/`에 선언·호출·임포트 반례를 추가하세요.
-
-(`npm run package` creates a VSIX file that VS Code can install. To add language analysis, register its grammar and extensions in `src/common/languages.json`, implement AST rules under `src/core/language/`, and add declaration, call, and import cases under `.build/.test/`.)
+`npm run package`는 VS Code가 설치할 수 있는 VSIX 파일을 생성합니다. 언어 분석을 추가할 때는 `src/common/languages.json`에 문법과 확장자를 등록하고, `src/core/language/`에 AST 규칙을 구현한 뒤 `.tools/.test/`에 선언·호출·임포트 반례를 추가하세요.
 
 ## License
 

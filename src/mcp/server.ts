@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { GraphTools } from "./tools";
+import { portableId } from '../storage/export';
 import * as fs from 'fs';
 import * as path from 'path';
 import { GraphWorkspaceStore } from '../storage/cache';
@@ -9,6 +10,7 @@ import { GraphData } from '../common/types';
 import { buildProjectIndex, ProjectWatcher } from '../core/build';
 import { APP_VERSION, DEFAULT_MAX_CHARS } from '../common/config';
 import languages from '../common/languages.json';
+import { EXTRACTION_VERSION, filterGraphSources, SourcePolicy } from '../core/source-policy';
 
 /** 지원 언어 및 확장자 목록을 모듈 로드 시 1회만 계산해 상태 응답마다 재할당하지 않는다. */
 const SUPPORTED_LANGUAGES = Object.keys(languages);
@@ -92,6 +94,7 @@ export class GraphMcpServer {
     private graphData: GraphData = { version: '1.0', symbols: {}, relations: {} };
     private loadedCacheMeta: { root: string; filePath: string; mtimeMs: number; size: number } | null = null;
     private tools: GraphTools;
+    private sourcePolicy: SourcePolicy | null = null;
 
     /** 기본 작업 영역 루트를 설정하고 MCP 도구를 등록한다. */
     constructor(private readonly workspaceRoot: string) {
@@ -127,6 +130,7 @@ export class GraphMcpServer {
                 this.loadedCacheMeta.filePath === activeFile &&
                 this.loadedCacheMeta.mtimeMs === stat.mtimeMs &&
                 this.loadedCacheMeta.size === stat.size
+                && this.sourcePolicy?.isCurrent()
             ) {
                 this.activeRoot = root;
                 return { root, store };
@@ -141,7 +145,9 @@ export class GraphMcpServer {
             }
             this.activeRoot = root;
             this.indexBuilt = loaded.data !== null;
-            this.graphData = loaded.data ?? { version: '1.0', symbols: {}, relations: {} };
+            this.sourcePolicy = new SourcePolicy(root);
+            this.sourcePolicy.restoreInputs(loaded.data?.sourcePolicyInputs || []);
+            this.graphData = loaded.data ? filterGraphSources(loaded.data, this.sourcePolicy) : { version: '1.0', symbols: {}, relations: {} };
             this.loadedCacheMeta = loaded.data ? { root, filePath: activeFile, mtimeMs: stat.mtimeMs, size: stat.size } : null;
             return { root, store };
         }
@@ -161,6 +167,10 @@ export class GraphMcpServer {
             workspaceRoot: root,
             symbolsCount: Object.keys(this.graphData.symbols).length,
             relationsCount: Object.keys(this.graphData.relations).length,
+            needsRebuild: this.indexBuilt && (this.graphData.extractionVersion !== EXTRACTION_VERSION
+                || this.graphData.sourcePolicyFingerprint !== this.sourcePolicy?.fingerprint()),
+            extractionVersion: EXTRACTION_VERSION,
+            includeExternal: this.graphData.includeExternal ?? false,
             supportedLanguages: SUPPORTED_LANGUAGES,
             supportedExtensions: SUPPORTED_EXTENSIONS,
             cachePath: paths.cachePath,
@@ -475,6 +485,20 @@ export class GraphMcpServer {
                 await this.reloadIndexIfNeeded(args[1]);
                 return JSON.stringify(this.tools.getSymbolInfo(args[0] || ''), null, 2);
             }
+            case 'def': {
+                const { root } = await this.reloadIndexIfNeeded(args[1]);
+                const symbol = this.tools.getSymbolInfo(args[0] || '');
+                return symbol ? `${portableId(symbol.filePath, root)}:${symbol.range.start.line + 1} ${symbol.name}` : '정의를 찾지 못했습니다.';
+            }
+            case 'outline': {
+                const { root } = await this.reloadIndexIfNeeded(args[1]);
+                const target = (args[0] || '').replace(/\\/g, '/');
+                return Object.values(this.graphData.symbols)
+                    .filter(symbol => portableId(symbol.filePath, root) === target || symbol.filePath === args[0])
+                    .sort((a, b) => a.range.start.line - b.range.start.line || a.name.localeCompare(b.name))
+                    .slice(0, 100)
+                    .map(symbol => `${portableId(symbol.filePath, root)}:${symbol.range.start.line + 1} ${symbol.kind} ${symbol.name}`).join('\n');
+            }
             case 'dependencies': {
                 await this.reloadIndexIfNeeded(args[1]);
                 return formatBoundedJson(this.tools.getDependencies(args[0] || '', { maxResults: 50 }));
@@ -532,6 +556,8 @@ export class GraphMcpServer {
                     '  cycles [project_path]                파일 간 순환 임포트 조회',
                     '  search <query> [project_path]        심볼 이름 검색',
                     '  symbol <name> [project_path]         단일 심볼 상세 정보 조회',
+                    '  def <name> [project_path]            정의 위치를 file:line으로 짧게 조회',
+                    '  outline <file> [project_path]        파일의 선언 위치를 최대 100개 조회',
                     '  callers <name> [project_path]        상위 호출자(caller) 조회',
                     '  callees <name> [project_path]        하위 피호출자(callee) 조회',
                     '  impact <name> [project_path]         변경 시 영향받는 상위 심볼 추적',
@@ -552,7 +578,7 @@ export class GraphMcpServer {
 const CLI_COMMANDS = new Set([
     'build', 'watch', 'status', 'overview', 'search', 'symbol', 'dependencies',
     'callers', 'callees', 'impact', 'query', 'path', 'god-nodes', 'communities', 'cycles',
-    'report', 'help', '--help', '-h'
+    'report', 'def', 'outline', 'help', '--help', '-h'
 ]);
 
 if (require.main === module) {
