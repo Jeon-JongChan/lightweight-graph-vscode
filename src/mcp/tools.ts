@@ -25,6 +25,93 @@ function tokenizeSearch(text: string): string[] {
         .filter(t => t.length >= 2);
 }
 
+interface SelectionIssue {
+    input: string;
+    reason: 'not_found' | 'ambiguous' | 'node_budget';
+    candidates?: string[];
+    candidateCount?: number;
+}
+
+type Selection = { node: ExportedNode; issue?: never } | { issue: SelectionIssue; node?: never };
+const MAX_SEEDS = 32;
+
+type NodeGroup = ExportedNode | ExportedNode[];
+type QueryIndex = ReturnType<typeof buildQueryIndex>;
+
+/** 조회할 때마다 전체 그래프를 복제하지 않고, 현재 내보내기 스냅샷당 하나의 색인을 만든다. */
+function buildQueryIndex(nodes: ExportedNode[], links: ExportedLink[], root: string) {
+    const ids = new Map<string, ExportedNode>();
+    const foldedIds = new Map<string, NodeGroup>();
+    const labels = new Map<string, NodeGroup>();
+    const foldedLabels = new Map<string, NodeGroup>();
+    // 한 노드만 일치하는 일반 키는 배열을 할당하지 않는다.
+    function group(map: Map<string, NodeGroup>, key: string, node: ExportedNode) {
+        const prior = map.get(key);
+        if (Array.isArray(prior)) prior.push(node);
+        else map.set(key, prior ? [prior, node] : node);
+    }
+    for (const n of nodes) {
+        ids.set(n.id, n);
+        group(foldedIds, n.id.toLowerCase(), n);
+        group(labels, n.label, n);
+        group(foldedLabels, n.label.toLowerCase(), n);
+    }
+    // BFS/DFS, 최단 경로, 출력 링크 조회가 같은 링크 위치 색인을 사용한다.
+    // 링크 자체는 내보내기 그래프의 단일 객체를 참조하며 두번째 그래프를 만들지 않는다.
+    const incident = new Map<string, number[]>();
+    function attach(id: string, index: number) {
+        const list = incident.get(id);
+        if (list) list.push(index); else incident.set(id, [index]);
+    }
+    for (let i = 0; i < links.length; i++) {
+        const link = links[i];
+        if (ids.has(link.source) && ids.has(link.target)) {
+            attach(link.source, i);
+            if (link.source !== link.target) attach(link.target, i);
+        }
+    }
+    const prefix = root.replace(/\\/g, '/').replace(/\/$/, '') + '/';
+    function select(input: string, legacyPath = false): Selection {
+        const missing: Selection = { issue: { input, reason: 'not_found' } };
+        let key = input.trim().replace(/\\/g, '/');
+        if (!key || key.split('::')[0].split('/').includes('..')) return missing;
+        const absolute = /^(?:\/|[A-Za-z]:\/)/.test(key);
+        if (absolute) {
+            // portableId()는 외부 경로를 basename으로 축약한다. 절대 경로 조회는 축약·접미사·case-fold 모두 금지한다.
+            const within = process.platform === 'win32' ? key.toLowerCase().startsWith(prefix.toLowerCase()) : key.startsWith(prefix);
+            if (!root || !within) return missing;
+            key = key.slice(prefix.length);
+        } else if (key.startsWith('./')) key = key.slice(2);
+        const exact = ids.get(key);
+        if (exact) return { node: exact };
+        if (absolute) return missing;
+        function pick(rows: NodeGroup | undefined): Selection {
+            if (!rows || Array.isArray(rows) && rows.length === 0) return missing;
+            if (!Array.isArray(rows)) return { node: rows };
+            if (rows.length === 1) return { node: rows[0] };
+            return { issue: { input, reason: 'ambiguous', candidateCount: rows.length,
+                candidates: rows.map(n => n.id).sort().slice(0, 8) } };
+        }
+        if (!legacyPath) return key.includes('/') || key.includes('::') ? missing : pick(labels.get(key));
+        const lower = key.toLowerCase();
+        const folded = foldedIds.get(lower);
+        if (folded) return pick(folded);
+        if (key.includes('/') || key.includes('::')) {
+            // 기존 상대 경로 suffix를 복원하되 단일 후보만 허용한다. 긴 경로의 모든 suffix를 저장하지 않는다.
+            const exactSuffix = nodes.filter(n => n.id.endsWith('/' + key) || n.id.endsWith('::' + key));
+            if (exactSuffix.length) return pick(exactSuffix);
+            return pick(nodes.filter(n => {
+                const id = n.id.toLowerCase();
+                return id.endsWith('/' + lower) || id.endsWith('::' + lower);
+            }));
+        }
+        const label = labels.get(key) ?? foldedLabels.get(lower);
+        if (label) return pick(label);
+        return pick(nodes.filter(n => n.id.toLowerCase().includes(lower)));
+    }
+    return { ids, incident, select };
+}
+
 /** 코드 그래프에 대한 심볼 검색·호출 추적·서브그래프 탐색·구조 분석 도구를 제공한다. */
 export class GraphTools {
     private cachedExport: {
@@ -35,17 +122,19 @@ export class GraphTools {
         relationCount: number;
         root: string;
         exported: ReturnType<typeof buildExportedGraph>;
+        queryIndex?: QueryIndex;
     } | null = null;
 
     /** 그래프 데이터 공급자와 선택적 루트 경로를 연결한다. */
-    constructor(private getGraphData: () => GraphData, private getWorkspaceRoot: () => string = () => '') {}
+    constructor(private getGraphData: () => GraphData, private getWorkspaceRoot: () => string = () => '',
+        private readonly immutableSnapshots = false) {}
 
     /** 동일한 그래프 스냅샷과 루트에 대해 내보내기 그래프(커뮤니티·핵심 노드 등)를 캐시해 재사용한다. */
     private getExportedGraph() {
         const data = this.getGraphData();
         const root = this.getWorkspaceRoot();
-        const symbolCount = Object.keys(data.symbols).length;
-        const relationCount = Object.keys(data.relations).length;
+        const symbolCount = this.immutableSnapshots ? 0 : Object.keys(data.symbols).length;
+        const relationCount = this.immutableSnapshots ? 0 : Object.keys(data.relations).length;
         if (
             this.cachedExport &&
             this.cachedExport.data === data &&
@@ -60,6 +149,12 @@ export class GraphTools {
         const exported = buildExportedGraph(data, root);
         this.cachedExport = { data, symbols: data.symbols, relations: data.relations, symbolCount, relationCount, root, exported };
         return exported;
+    }
+
+    /** getExportedGraph의 기존 무효화 조건과 함께 색인을 교체한다. 이전 스냅샷을 보존하지 않는다. */
+    private getQueryIndex(exported: ReturnType<typeof buildExportedGraph>): QueryIndex {
+        const cache = this.cachedExport!;
+        return cache.queryIndex ??= buildQueryIndex(exported.nodes, exported.links, cache.root);
     }
 
     /** 이름이나 식별자 패턴으로 심볼을 검색하고 일치도 순으로 반환한다. */
@@ -86,34 +181,64 @@ export class GraphTools {
         return scored.slice(0, maxNodes).map(item => item.sym);
     }
 
-    /** 정확한 ID·접미사·포터블 ID·이름 순으로 단일 심볼 정보를 찾는다. */
+    /** 정확한 절대·상대 ID를 우선하고, 접미사·짧은 이름은 유일한 후보일 때만 반환한다. */
     public getSymbolInfo(symbolName: string): SymbolInfo | null {
         const data = this.getGraphData();
-        if (data.symbols[symbolName]) {
+        if (Object.prototype.hasOwnProperty.call(data.symbols, symbolName)) {
             return data.symbols[symbolName];
         }
-        for (const id in data.symbols) {
-            if (id.endsWith(`::${symbolName}`)) {
-                return data.symbols[id];
+        const trimmed = symbolName.trim();
+        if (!trimmed) return null;
+        const norm = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+        const root = this.getWorkspaceRoot();
+        const entries = Object.entries(data.symbols);
+
+        // 1단계: 정규화된 절대 ID 또는 프로젝트 상대 ID의 정확한 일치
+        for (const [id, sym] of entries) {
+            const normId = id.replace(/\\/g, '/');
+            if (normId === norm || (root && portableId(id, root) === norm)) {
+                return sym;
             }
         }
-        // query_graph·get_god_nodes 등이 반환하는 포터블 ID(예: src/a.ts::Foo) 및 슬래시 정규화 경로를 지원한다.
-        const norm = symbolName.trim().replace(/\\/g, '/');
-        if (norm.includes('/') || norm.includes('::')) {
-            const root = this.getWorkspaceRoot();
-            for (const id in data.symbols) {
-                const normId = id.replace(/\\/g, '/');
-                if (normId === norm || normId.endsWith(`/${norm}`) || normId.endsWith(`::${norm}`) || (root && portableId(id, root) === norm)) {
-                    return data.symbols[id];
-                }
-            }
+
+        // 2단계: 경로·스코프 접미사 일치 (유일한 1개일 때만 허용)
+        const suffixMatches = entries.filter(([id]) => {
+            const normId = id.replace(/\\/g, '/');
+            return normId.endsWith(`/${norm}`) || normId.endsWith(`::${norm}`);
+        });
+        if (suffixMatches.length === 1) {
+            return suffixMatches[0][1];
         }
-        for (const id in data.symbols) {
-            if (data.symbols[id].name === symbolName) {
-                return data.symbols[id];
+        if (suffixMatches.length > 1) {
+            return null;
+        }
+
+        // 3단계: 경로 구분자가 없는 단순 이름 일치 (유일한 1개일 때만 허용)
+        if (!norm.includes('/') && !norm.includes('::')) {
+            const nameMatches = entries.filter(([, sym]) => sym.name === trimmed);
+            if (nameMatches.length === 1) {
+                return nameMatches[0][1];
             }
         }
         return null;
+    }
+
+    /** 정확한 절대·상대 경로를 우선하고, 접미사 경로는 유일할 때만 파일 경로를 선택한다. */
+    private resolveFilePath(target: string, files: string[]): string | undefined {
+        const trimmed = target.trim();
+        if (!trimmed) return undefined;
+        const normTarget = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+        const root = this.getWorkspaceRoot();
+        const uniqueFiles = [...new Set(files)];
+
+        for (const file of uniqueFiles) {
+            const normFile = file.replace(/\\/g, '/');
+            if (file === target || normFile === normTarget || (root !== '' && portableId(file, root) === normTarget)) {
+                return file;
+            }
+        }
+        const suffixMatches = uniqueFiles.filter(file => file.replace(/\\/g, '/').endsWith(`/${normTarget}`));
+        return suffixMatches.length === 1 ? suffixMatches[0] : undefined;
     }
 
     /** 특정 심볼 또는 파일(절대·상대 경로 모두 지원)이 의존하는 모든 관계를 반환한다. */
@@ -121,16 +246,12 @@ export class GraphTools {
         const data = this.getGraphData();
         const results: Relation[] = [];
         const targetSym = this.getSymbolInfo(target);
-        const normTarget = target.trim().replace(/\\/g, '/');
-        const root = this.getWorkspaceRoot();
         const allFiles = data.files?.length ? data.files : Object.values(data.symbols).map(symbol => symbol.filePath);
-        const matchedFile = allFiles.find(file => {
-            const normFile = file.replace(/\\/g, '/');
-            return file === target || normFile === normTarget || normFile.endsWith(`/${normTarget}`) || (root !== '' && portableId(file, root) === normTarget);
-        });
+        const matchedFile = this.resolveFilePath(target, allFiles);
         if (!targetSym && !matchedFile) return results;
 
         for (const id in data.relations) {
+            if (!Object.prototype.hasOwnProperty.call(data.relations, id)) continue;
             const rel = data.relations[id];
             if (matchedFile ? rel.sourceId === matchedFile || rel.sourceId.startsWith(`${matchedFile}::`)
                 : rel.sourceId === targetSym!.id || rel.sourceId === targetSym!.filePath) {
@@ -284,31 +405,26 @@ export class GraphTools {
         };
     }
 
-    /** 불용어 제거·IDF 가중치·용어별 시드 보장으로 시드 노드를 선정한 뒤 BFS/DFS 서브그래프를 탐색한다. */
-    public queryGraph(question: string, mode: 'bfs' | 'dfs' = 'bfs', depth: number = 3, maxNodes: number = 30) {
-        maxNodes = Math.floor(maxNodes);
-        if (!question.trim() || maxNodes <= 0) {
-            return { question, mode, depth, seedNodes: [], nodes: [], links: [] };
-        }
-        const exported = this.getExportedGraph();
+    /** 기존 자연어 순위 계산은 명시 시드가 없는 질의에만 적용한다. */
+    private keywordSeeds(question: string, maxNodes: number, nodes: ExportedNode[]): ExportedNode[] {
         const rawTokens = Array.from(new Set(tokenizeSearch(question)));
         const filteredTokens = rawTokens.filter(t => !QUERY_STOPWORDS.has(t));
         const terms = filteredTokens.length > 0 ? filteredTokens : rawTokens;
         const qFull = question.toLowerCase().trim();
-        const totalNodes = Math.max(1, exported.nodes.length);
+        const totalNodes = Math.max(1, nodes.length);
 
         // 희귀 식별자에 높은 가중치를 부여하기 위한 IDF 계산
         const idf = new Map<string, number>();
         for (const term of terms) {
             let df = 0;
-            for (const node of exported.nodes) {
+            for (const node of nodes) {
                 if (node.norm_label.includes(term) || node.id.toLowerCase().includes(term)) df++;
             }
             idf.set(term, Math.log(1 + totalNodes / (1 + df)));
         }
 
         const bestByTerm = new Map<string, { score: number; node: ExportedNode }>();
-        const scored = exported.nodes.map(node => {
+        const scored = nodes.map(node => {
             let score = 0;
             const label = node.norm_label;
             const labelTokens = tokenizeSearch(node.label);
@@ -367,13 +483,39 @@ export class GraphTools {
             }
         }
 
-        const nodeById = new Map<string, ExportedNode>(exported.nodes.map(n => [n.id, n]));
-        const adj = new Map<string, string[]>();
-        for (const n of exported.nodes) adj.set(n.id, []);
-        for (const l of exported.links) {
-            adj.get(l.source)?.push(l.target);
-            adj.get(l.target)?.push(l.source);
+        return seeds;
+    }
+
+    /** 명시한 시드는 순서를 유지하며, 찾지 못한 시드를 키워드 추측으로 대체하지 않는다. */
+    public queryGraph(question: string, mode: 'bfs' | 'dfs' = 'bfs', depth: number = 3,
+        maxNodes: number = 30, seedInputs?: string[]) {
+        maxNodes = Math.floor(maxNodes);
+        const empty = { question, mode, depth, seedNodes: [], nodes: [], links: [] };
+        if ((!question.trim() && !seedInputs?.length) || maxNodes <= 0) return empty;
+        const exported = this.getExportedGraph();
+        const explicit = Boolean(seedInputs?.length);
+        const seedIssues: SelectionIssue[] = [];
+        let seeds: ExportedNode[];
+        if (explicit) {
+            if (seedInputs!.length > MAX_SEEDS || seedInputs!.some(s => !s.trim())) {
+                throw new Error('시드는 비어 있지 않은 문자열 1~32개여야 합니다.');
+            }
+            const select = this.getQueryIndex(exported).select;
+            const seen = new Set<string>();
+            seeds = [];
+            for (const input of new Set(seedInputs)) {
+                const result = select(input);
+                if (result.issue) { seedIssues.push(result.issue); continue; }
+                if (seen.has(result.node.id)) continue;
+                seen.add(result.node.id);
+                if (seeds.length >= maxNodes) seedIssues.push({ input, reason: 'node_budget' });
+                else seeds.push(result.node);
+            }
+            if (!seeds.length) return { ...empty, seedIssues };
+        } else {
+            seeds = this.keywordSeeds(question, maxNodes, exported.nodes);
         }
+        const { ids: nodeById, incident } = this.getQueryIndex(exported);
 
         const visited = new Set<string>(seeds.map(s => s.id));
         const frontier: Array<{ id: string; d: number }> = seeds.map(s => ({ id: s.id, d: 0 }));
@@ -383,7 +525,9 @@ export class GraphTools {
         while ((mode === 'dfs' ? frontier.length > 0 : head < frontier.length) && visited.size < maxNodes) {
             const current = mode === 'dfs' ? frontier.pop()! : frontier[head++];
             if (current.d >= depth) continue;
-            for (const nb of adj.get(current.id) || []) {
+            for (const index of incident.get(current.id) || []) {
+                const edge = exported.links[index];
+                const nb = edge.source === current.id ? edge.target : edge.source;
                 if (!visited.has(nb)) {
                     visited.add(nb);
                     frontier.push({ id: nb, d: current.d + 1 });
@@ -393,13 +537,22 @@ export class GraphTools {
         }
 
         const subNodes = [...visited].map(id => nodeById.get(id)!).filter(Boolean);
-        const subLinks = exported.links.filter(l => visited.has(l.source) && visited.has(l.target));
+        const selectedLinks = new Set<number>();
+        for (const id of visited) {
+            for (const index of incident.get(id) || []) {
+                const link = exported.links[index];
+                if (visited.has(link.source) && visited.has(link.target)) selectedLinks.add(index);
+            }
+        }
+        // 전역 링크 순서를 유지하여 수정 전 JSON 결과와 비교 가능하게 한다.
+        const subLinks = [...selectedLinks].sort((a, b) => a - b).map(i => exported.links[i]);
         return {
             question,
             mode,
             depth,
             seedNodes: seeds.map(s => s.id),
             nodes: subNodes,
+            ...(explicit ? { seedIssues } : {}),
             links: subLinks
         };
     }
@@ -407,36 +560,20 @@ export class GraphTools {
     /** 두 심볼·파일 사이의 최단 연결 경로(의미 연결 우선 BFS, 필요 시 구조적 contains 폴백)를 탐색한다. */
     public findShortestPath(sourceQuery: string, targetQuery: string, maxHops: number = 8) {
         const exported = this.getExportedGraph();
-        const resolveNode = (q: string): ExportedNode | undefined => {
-            const trimmed = q.trim().replace(/\\/g, '/');
-            const lower = trimmed.toLowerCase();
-            return exported.nodes.find(n => n.id === trimmed) ||
-                exported.nodes.find(n => n.id.toLowerCase() === lower) ||
-                exported.nodes.find(n => n.id.endsWith(`::${trimmed}`) || n.id.endsWith(`/${trimmed}`)) ||
-                exported.nodes.find(n => n.id.toLowerCase().endsWith(`::${lower}`) || n.id.toLowerCase().endsWith(`/${lower}`)) ||
-                exported.nodes.find(n => n.label === trimmed) ||
-                exported.nodes.find(n => n.norm_label === lower) ||
-                exported.nodes.find(n => n.id.toLowerCase().includes(lower));
-        };
-
-        const srcNode = resolveNode(sourceQuery);
-        const tgtNode = resolveNode(targetQuery);
+        const { select, incident } = this.getQueryIndex(exported);
+        const src = select(sourceQuery, true), tgt = select(targetQuery, true);
+        const srcNode = src.node, tgtNode = tgt.node;
         if (!srcNode || !tgtNode) {
-            return { found: false, hops: -1, source: srcNode?.id || sourceQuery, target: tgtNode?.id || targetQuery, pathNodes: [], pathLinks: [] };
+            return { found: false, hops: -1, source: srcNode?.id || sourceQuery, target: tgtNode?.id || targetQuery,
+                pathNodes: [], pathLinks: [], endpointIssues: {
+                    ...(src.issue ? { source: src.issue } : {}), ...(tgt.issue ? { target: tgt.issue } : {})
+                } };
         }
         if (srcNode.id === tgtNode.id) {
             return { found: true, hops: 0, source: srcNode.id, target: tgtNode.id, pathNodes: [srcNode.id], pathLinks: [] };
         }
 
         const runBfs = (includeContains: boolean) => {
-            const adj = new Map<string, Array<{ next: string; link: ExportedLink }>>();
-            for (const n of exported.nodes) adj.set(n.id, []);
-            for (const link of exported.links) {
-                if (!includeContains && link.relation === 'contains') continue;
-                adj.get(link.source)?.push({ next: link.target, link });
-                adj.get(link.target)?.push({ next: link.source, link });
-            }
-
             const queue: string[] = [srcNode.id];
             const prev = new Map<string, { from: string; link: ExportedLink }>();
             const dist = new Map<string, number>([[srcNode.id, 0]]);
@@ -447,11 +584,14 @@ export class GraphTools {
                 if (cur === tgtNode.id) break;
                 if (d >= maxHops) continue;
 
-                for (const edge of adj.get(cur) || []) {
-                    if (!dist.has(edge.next)) {
-                        dist.set(edge.next, d + 1);
-                        prev.set(edge.next, { from: cur, link: edge.link });
-                        queue.push(edge.next);
+                for (const index of incident.get(cur) || []) {
+                    const link = exported.links[index];
+                    if (!includeContains && link.relation === 'contains') continue;
+                    const next = link.source === cur ? link.target : link.source;
+                    if (!dist.has(next)) {
+                        dist.set(next, d + 1);
+                        prev.set(next, { from: cur, link });
+                        queue.push(next);
                     }
                 }
             }

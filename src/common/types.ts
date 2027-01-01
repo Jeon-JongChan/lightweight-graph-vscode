@@ -44,14 +44,9 @@ export interface Relation {
 
 export interface GraphData {
     version: string;
+    cleared?: boolean; // 명시적 캐시 초기화 상태를 빈 프로젝트 색인 결과와 구분한다.
     files?: string[]; // 선언 없는 프로젝트·설정 파일도 실제 색인된 파일로 보존한다.
     symbols: Record<string, SymbolInfo>;
     relations: Record<string, Relation>;
     extractedRelations?: Record<string, Relation>; // 증분 갱신 시 다시 해석할 원시 AST 사실이다.
-}
-
-export interface McpQueryOptions {
-    maxDepth?: number;
-    maxNodes?: number;
-    maxResultChars?: number;
 }

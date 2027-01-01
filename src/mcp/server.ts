@@ -7,39 +7,81 @@ import * as path from 'path';
 import { GraphCache } from '../storage/cache';
 import { GraphData } from '../common/types';
 import { buildProjectIndex, ProjectWatcher } from '../core/build';
+import { APP_VERSION } from '../common/config';
 import languages from '../common/languages.json';
+
+/** 단일 요청에서 격리하여 사용하는 프로젝트 그래프 스냅샷과 조회 도구 묶음이다. */
+export interface LoadedProjectContext {
+    root: string;
+    cache: GraphCache;
+    graphData: GraphData;
+    indexBuilt: boolean;
+    tools: GraphTools;
+}
+
+/** 프로젝트 루트별 불변 캐시 메타데이터와 재사용 가능한 조회 도구를 보관한다. */
+interface CachedProjectEntry {
+    filePath: string;
+    mtimeMs: number;
+    ctimeMs: number;
+    dev: number;
+    ino: number;
+    size: number;
+    graphData: GraphData;
+    indexBuilt: boolean;
+    tools: GraphTools;
+}
+
+const MAX_CACHED_PROJECTS = 16;
 
 /** 다중 프로젝트 경로(project_path)와 전역·작업영역 실행을 모두 지원하는 그래프 MCP 서버이다. */
 export class GraphMcpServer {
     private server: McpServer;
-    private activeRoot: string;
-    private indexBuilt = false;
-    private graphData: GraphData = { version: '1.0', symbols: {}, relations: {} };
-    private loadedCacheMeta: { root: string; filePath: string; mtimeMs: number; size: number } | null = null;
-    private tools: GraphTools;
+    private projectCache = new Map<string, CachedProjectEntry>();
 
     /** 기본 작업 영역 루트를 설정하고 MCP 도구를 등록한다. */
-    constructor(private readonly workspaceRoot: string) {
-        this.activeRoot = fs.existsSync(workspaceRoot) ? fs.realpathSync(workspaceRoot) : path.resolve(workspaceRoot);
+    constructor(private readonly workspaceRoot: string, private readonly fixedRoot = false, private readonly graphOwner?: GraphMcpServer) {
         this.server = new McpServer({
             name: "Lightweight Graph MCP",
-            version: "1.0.1"
+            version: APP_VERSION
         });
-        this.tools = new GraphTools(() => this.graphData, () => this.activeRoot);
         this.registerTools();
+    }
+
+    /** Stateless transports get independent protocol state but share one immutable graph per bound root. */
+    public localRequest(): GraphMcpServer {
+        if(!this.fixedRoot || this.graphOwner) throw new Error('A bound workspace is required.');
+        return new GraphMcpServer(this.workspaceRoot,true,this);
     }
 
     /** 요청별 project_path 또는 기본 작업 영역 루트를 검증하여 실제 경로로 반환한다. */
     private resolveTargetRoot(projectPath?: string): string {
         const target = projectPath ? path.resolve(projectPath) : this.workspaceRoot;
+        if (this.fixedRoot && target !== this.workspaceRoot) throw new Error("This server only serves its own workspace.");
         if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
             throw new Error(`유효한 프로젝트 디렉터리 경로가 아닙니다: ${target}`);
         }
-        return fs.realpathSync(target);
+        const resolved = fs.realpathSync(target);
+        if (this.fixedRoot && resolved !== this.workspaceRoot) throw new Error("This server only serves its own workspace.");
+        return resolved;
     }
 
-    /** 대상 프로젝트의 캐시가 변경되었을 때만 다시 읽어 메모리에 반영한다. */
-    public async reloadIndexIfNeeded(projectPath?: string): Promise<{ root: string; cache: GraphCache }> {
+    /** 프로젝트 루트별 캐시 항목을 LRU 순서로 저장하고 상한을 유지한다. */
+    private rememberProjectCache(root: string, entry: CachedProjectEntry): void {
+        this.projectCache.delete(root);
+        this.projectCache.set(root, entry);
+        while (this.projectCache.size > MAX_CACHED_PROJECTS) {
+            const oldestKey = this.projectCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.projectCache.delete(oldestKey);
+        }
+    }
+
+    /** 대상 프로젝트의 캐시가 변경되었을 때만 다시 읽어 요청 전용 스냅샷으로 반환한다. */
+    public async reloadIndexIfNeeded(projectPath?: string, forceReload = false): Promise<LoadedProjectContext> {
+        if (this.graphOwner) {
+            return this.graphOwner.reloadIndexIfNeeded(projectPath, forceReload);
+        }
         const root = this.resolveTargetRoot(projectPath);
         const cache = new GraphCache(root);
         const primaryPath = cache.getCachePath();
@@ -48,29 +90,50 @@ export class GraphMcpServer {
 
         if (activeFile) {
             const stat = fs.statSync(activeFile);
+            const cached = !forceReload ? this.projectCache.get(root) : undefined;
             if (
-                this.loadedCacheMeta &&
-                this.loadedCacheMeta.root === root &&
-                this.loadedCacheMeta.filePath === activeFile &&
-                this.loadedCacheMeta.mtimeMs === stat.mtimeMs &&
-                this.loadedCacheMeta.size === stat.size
+                cached &&
+                cached.filePath === activeFile &&
+                cached.mtimeMs === stat.mtimeMs &&
+                cached.ctimeMs === stat.ctimeMs &&
+                cached.dev === stat.dev &&
+                cached.ino === stat.ino &&
+                cached.size === stat.size
             ) {
-                this.activeRoot = root;
-                return { root, cache };
+                this.rememberProjectCache(root, cached);
+                return { root, cache, graphData: cached.graphData, indexBuilt: cached.indexBuilt, tools: cached.tools };
             }
             const loaded = await cache.load();
-            this.activeRoot = root;
-            this.indexBuilt = loaded !== null;
-            this.graphData = loaded ?? { version: '1.0', symbols: {}, relations: {} };
-            this.loadedCacheMeta = loaded ? { root, filePath: activeFile, mtimeMs: stat.mtimeMs, size: stat.size } : null;
-            return { root, cache };
+            const graphData: GraphData = loaded ?? { version: '1.0', symbols: {}, relations: {} };
+            const indexBuilt = loaded !== null;
+            const tools = new GraphTools(() => graphData, () => root, true);
+            if (loaded) {
+                this.rememberProjectCache(root, {
+                    filePath: activeFile,
+                    mtimeMs: stat.mtimeMs,
+                    ctimeMs: stat.ctimeMs,
+                    dev: stat.dev,
+                    ino: stat.ino,
+                    size: stat.size,
+                    graphData,
+                    indexBuilt,
+                    tools
+                });
+            } else {
+                this.projectCache.delete(root);
+            }
+            return { root, cache, graphData, indexBuilt, tools };
         }
 
-        this.activeRoot = root;
-        this.indexBuilt = false;
-        this.graphData = { version: '1.0', symbols: {}, relations: {} };
-        this.loadedCacheMeta = null;
-        return { root, cache };
+        this.projectCache.delete(root);
+        const emptyGraph: GraphData = { version: '1.0', symbols: {}, relations: {} };
+        return {
+            root,
+            cache,
+            graphData: emptyGraph,
+            indexBuilt: false,
+            tools: new GraphTools(() => emptyGraph, () => root, true)
+        };
     }
 
     /** 그래프 생성 및 심볼·호출·서브그래프·커뮤니티 조회 도구 13개를 등록한다. */
@@ -84,7 +147,7 @@ export class GraphMcpServer {
                 try {
                     const root = this.resolveTargetRoot(project_path);
                     const result = await buildProjectIndex(root, path.resolve(__dirname, '../..'));
-                    await this.reloadIndexIfNeeded(root);
+                    await this.reloadIndexIfNeeded(root, true);
                     return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
                 } catch (error) {
                     return { isError: true, content: [{ type: 'text' as const, text: `그래프 생성 실패: ${error}` }] };
@@ -99,8 +162,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ query, max_nodes, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const results = this.tools.searchSymbols(query, max_nodes ?? 30);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const results = tools.searchSymbols(query, max_nodes ?? 30);
                 return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }] };
             }
         );
@@ -112,8 +175,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ symbol, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const info = this.tools.getSymbolInfo(symbol);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const info = tools.getSymbolInfo(symbol);
                 return { content: [{ type: "text", text: info ? JSON.stringify(info, null, 2) : "Symbol not found" }] };
             }
         );
@@ -125,8 +188,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ target, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const deps = this.tools.getDependencies(target);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const deps = tools.getDependencies(target);
                 return { content: [{ type: "text", text: JSON.stringify(deps, null, 2) }] };
             }
         );
@@ -138,8 +201,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ target, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const callers = this.tools.getCallers(target);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const callers = tools.getCallers(target);
                 return { content: [{ type: "text", text: JSON.stringify(callers, null, 2) }] };
             }
         );
@@ -151,8 +214,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ target, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const callees = this.tools.getCallees(target);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const callees = tools.getCallees(target);
                 return { content: [{ type: "text", text: JSON.stringify(callees, null, 2) }] };
             }
         );
@@ -165,8 +228,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ target, max_depth, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const impact = this.tools.getImpact(target, max_depth ?? 3);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const impact = tools.getImpact(target, max_depth ?? 3);
                 return { content: [{ type: "text", text: JSON.stringify(impact, null, 2) }] };
             }
         );
@@ -174,15 +237,16 @@ export class GraphMcpServer {
         this.server.tool("query_graph",
             "질의어와 관련된 시드 노드에서 BFS 또는 DFS로 주변 서브그래프 문맥을 탐색합니다.",
             {
-                question: z.string().describe("검색할 키워드, 심볼 이름 또는 질문"),
+                question: z.string().describe("검색할 키워드 또는 질문 (명시 시드 사용 시 빈 문자열 허용)"),
+                seeds: z.array(z.string().trim().min(1)).min(1).max(32).optional().describe("순위 검색 대신 사용할 시작 노드: 정확한 ID·파일 경로·고유 라벨 (최대 32개)"),
                 mode: z.enum(["bfs", "dfs"]).optional().describe("탐색 방식: bfs(기본) 또는 dfs"),
                 depth: z.number().int().min(1).optional().describe("탐색 깊이 (기본 3)"),
                 max_nodes: z.number().int().min(1).optional().describe("최대 반환 노드 수 (기본 30)"),
                 project_path: projectPathParam
             },
-            async ({ question, mode, depth, max_nodes, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const result = this.tools.queryGraph(question, mode ?? "bfs", depth ?? 3, max_nodes ?? 30);
+            async ({ question, mode, depth, max_nodes, seeds, project_path }) => {
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const result = tools.queryGraph(question, mode ?? "bfs", depth ?? 3, max_nodes ?? 30, seeds);
                 return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
             }
         );
@@ -196,8 +260,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ source, target, max_hops, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const result = this.tools.findShortestPath(source, target, max_hops ?? 8);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const result = tools.findShortestPath(source, target, max_hops ?? 8);
                 return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
             }
         );
@@ -209,8 +273,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ top_n, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const result = this.tools.getGodNodes(top_n ?? 10);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const result = tools.getGodNodes(top_n ?? 10);
                 return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
             }
         );
@@ -222,8 +286,8 @@ export class GraphMcpServer {
                 project_path: projectPathParam
             },
             async ({ community_id, project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const result = this.tools.getCommunities(community_id);
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const result = tools.getCommunities(community_id);
                 return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
             }
         );
@@ -232,8 +296,8 @@ export class GraphMcpServer {
             "프로젝트의 파일·심볼·관계·커뮤니티 통계와 핵심 노드를 요약합니다.",
             { project_path: projectPathParam },
             async ({ project_path }) => {
-                await this.reloadIndexIfNeeded(project_path);
-                const overview = this.tools.getProjectOverview();
+                const { tools } = await this.reloadIndexIfNeeded(project_path);
+                const overview = tools.getProjectOverview();
                 return { content: [{ type: "text", text: JSON.stringify(overview, null, 2) }] };
             }
         );
@@ -242,17 +306,17 @@ export class GraphMcpServer {
             "현재 프로젝트 그래프 색인 상태, 산출물 경로, 지원 언어 목록을 확인합니다.",
             { project_path: projectPathParam },
             async ({ project_path }) => {
-                const { root, cache } = await this.reloadIndexIfNeeded(project_path);
+                const { root, cache, graphData, indexBuilt } = await this.reloadIndexIfNeeded(project_path);
                 const dir = path.dirname(cache.getCachePath());
-                const symbolsCount = Object.keys(this.graphData.symbols).length;
-                const status = this.indexBuilt ? "Ready" : "NotBuilt";
+                const symbolsCount = Object.keys(graphData.symbols).length;
+                const status = indexBuilt ? "Ready" : "NotBuilt";
                 return {
                     content: [
                         { type: "text", text: JSON.stringify({
                             status,
                             workspaceRoot: root,
                             symbolsCount,
-                            relationsCount: Object.keys(this.graphData.relations).length,
+                            relationsCount: Object.keys(graphData.relations).length,
                             supportedLanguages: Object.keys(languages),
                             supportedExtensions: [...new Set(Object.values(languages).flatMap(config => config.extensions))],
                             cachePath: cache.getCachePath(),
@@ -279,28 +343,36 @@ export class GraphMcpServer {
             case 'watch': {
                 const root = this.resolveTargetRoot(args[0]);
                 const debounceMs = Math.max(200, Number(args[1]) * 1000 || 2500);
+                let failWatch: ((err: unknown) => void) | undefined;
                 const watcher = new ProjectWatcher(root, path.resolve(__dirname, '../..'), {
                     debounceMs,
                     onRebuildStart: files => console.error(`[graph-mcp watch] 변경 감지 (${files.length}개 파일) -> 그래프 갱신 시작...`),
                     onRebuildDone: res => console.error(`[graph-mcp watch] 갱신 완료: 파일 ${res.filesIndexed}개, 심볼 ${res.symbolsCount}개, 관계 ${res.relationsCount}개`),
-                    onRebuildError: err => console.error(`[graph-mcp watch] 갱신 실패: ${err}`)
+                    onRebuildError: err => console.error(`[graph-mcp watch] 갱신 실패: ${err}`),
+                    onWatchError: err => failWatch?.(err)
                 });
                 watcher.start();
                 console.error(`[graph-mcp watch] 감시 중: ${root} (디바운스 ${debounceMs / 1000}초, 종료하려면 Ctrl+C)`);
-                await new Promise<void>(resolve => {
-                    process.once('SIGINT', () => { watcher.stop(); resolve(); });
-                    process.once('SIGTERM', () => { watcher.stop(); resolve(); });
+                await new Promise<void>((resolve, reject) => {
+                    const cleanup = () => {
+                        process.off('SIGINT', onSignal);
+                        process.off('SIGTERM', onSignal);
+                    };
+                    const onSignal = () => { cleanup(); watcher.stop(); resolve(); };
+                    failWatch = err => { cleanup(); watcher.stop(); reject(err); };
+                    process.once('SIGINT', onSignal);
+                    process.once('SIGTERM', onSignal);
                 });
                 return JSON.stringify({ status: 'Stopped', workspaceRoot: root }, null, 2);
             }
             case 'status': {
-                const { root, cache } = await this.reloadIndexIfNeeded(args[0]);
+                const { root, cache, graphData, indexBuilt } = await this.reloadIndexIfNeeded(args[0]);
                 const dir = path.dirname(cache.getCachePath());
                 return JSON.stringify({
-                    status: this.indexBuilt ? 'Ready' : 'NotBuilt',
+                    status: indexBuilt ? 'Ready' : 'NotBuilt',
                     workspaceRoot: root,
-                    symbolsCount: Object.keys(this.graphData.symbols).length,
-                    relationsCount: Object.keys(this.graphData.relations).length,
+                    symbolsCount: Object.keys(graphData.symbols).length,
+                    relationsCount: Object.keys(graphData.relations).length,
                     supportedLanguages: Object.keys(languages),
                     supportedExtensions: [...new Set(Object.values(languages).flatMap(config => config.extensions))],
                     cachePath: cache.getCachePath(),
@@ -310,48 +382,60 @@ export class GraphMcpServer {
                 }, null, 2);
             }
             case 'overview': {
-                await this.reloadIndexIfNeeded(args[0]);
-                return JSON.stringify(this.tools.getProjectOverview(), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[0]);
+                return JSON.stringify(tools.getProjectOverview(), null, 2);
             }
             case 'search': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.searchSymbols(args[0] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[1]);
+                return JSON.stringify(tools.searchSymbols(args[0] || ''), null, 2);
             }
             case 'symbol': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.getSymbolInfo(args[0] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[1]);
+                return JSON.stringify(tools.getSymbolInfo(args[0] || ''), null, 2);
             }
             case 'dependencies': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.getDependencies(args[0] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[1]);
+                return JSON.stringify(tools.getDependencies(args[0] || ''), null, 2);
             }
             case 'callers': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.getCallers(args[0] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[1]);
+                return JSON.stringify(tools.getCallers(args[0] || ''), null, 2);
             }
             case 'callees': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.getCallees(args[0] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[1]);
+                return JSON.stringify(tools.getCallees(args[0] || ''), null, 2);
             }
             case 'impact': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.getImpact(args[0] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[1]);
+                return JSON.stringify(tools.getImpact(args[0] || ''), null, 2);
             }
             case 'query': {
-                await this.reloadIndexIfNeeded(args[1]);
-                return JSON.stringify(this.tools.queryGraph(args[0] || ''), null, 2);
+                let projectPath: string | undefined;
+                const seeds: string[] = [];
+                for (let i = 1; i < args.length; i++) {
+                    if (args[i] === '--seed') {
+                        const value = args[++i];
+                        if (!value?.trim() || value === '--seed' || seeds.length === 32) {
+                            throw new Error('--seed 다음에 ID·파일 경로·라벨을 지정하세요 (최대 32개).');
+                        }
+                        seeds.push(value);
+                    } else if (!projectPath) projectPath = args[i];
+                    else throw new Error('사용법: query <question> [project_path] [--seed <node>]...');
+                }
+                const { tools } = await this.reloadIndexIfNeeded(projectPath);
+                return JSON.stringify(tools.queryGraph(args[0] || '', 'bfs', 3, 30, seeds), null, 2);
             }
             case 'path': {
-                await this.reloadIndexIfNeeded(args[2]);
-                return JSON.stringify(this.tools.findShortestPath(args[0] || '', args[1] || ''), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[2]);
+                return JSON.stringify(tools.findShortestPath(args[0] || '', args[1] || ''), null, 2);
             }
             case 'god-nodes': {
-                await this.reloadIndexIfNeeded(args[0]);
-                return JSON.stringify(this.tools.getGodNodes(10), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[0]);
+                return JSON.stringify(tools.getGodNodes(10), null, 2);
             }
             case 'communities': {
-                await this.reloadIndexIfNeeded(args[0]);
-                return JSON.stringify(this.tools.getCommunities(), null, 2);
+                const { tools } = await this.reloadIndexIfNeeded(args[0]);
+                return JSON.stringify(tools.getCommunities(), null, 2);
             }
             case 'report': {
                 const { cache } = await this.reloadIndexIfNeeded(args[0]);
@@ -367,7 +451,7 @@ export class GraphMcpServer {
                     '  build [project_path]                 프로젝트 코드 그래프 생성 (.tools/.graphify)',
                     '  status [project_path]                색인 상태 및 산출물 경로 확인',
                     '  overview [project_path]              프로젝트 전체 통계 및 핵심 노드 요약',
-                    '  query <question> [project_path]      키워드 기반 BFS 서브그래프 문맥 탐색',
+                    '  query <question> [project_path] [--seed <node>]...  키워드 또는 명시한 노드에서 BFS 탐색',
                     '  path <source> <target> [project_path] 두 심볼·파일 간 최단 경로 탐색',
                     '  god-nodes [project_path]             가장 연결이 집중된 핵심 심볼 조회',
                     '  communities [project_path]           탐지된 커뮤니티 및 응집도 조회',
@@ -380,6 +464,9 @@ export class GraphMcpServer {
                 ].join('\n');
         }
     }
+
+    public connect(transport: import("@modelcontextprotocol/sdk/shared/transport.js").Transport) { return this.server.connect(transport); }
+    public close() { return this.server.close(); }
 
     /** stdout을 MCP 전용으로 유지하며 stdio 전송을 시작한다. */
     public async start() {

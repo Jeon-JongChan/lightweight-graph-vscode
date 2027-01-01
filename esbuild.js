@@ -1,10 +1,13 @@
 const esbuild = require("esbuild");
 const fs = require("fs");
 const path = require("path");
+const pkg = require("./package.json");
 const languages = require("./src/common/languages.json");
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
+const distDir = process.env.DIST_DIR || 'dist';
+const nodeModulesDir = process.env.NODE_MODULES_DIR || 'node_modules';
 
 /**
  * @type {import('esbuild').Plugin}
@@ -34,11 +37,11 @@ const esbuildProblemMatcherPlugin = {
 //   to the bundle file).
 // - Grammar WASM files are loaded by src/core/parser.ts from dist/wasm.
 const wasmAssets = [
-    ['node_modules/web-tree-sitter/tree-sitter.wasm', 'dist/extension/tree-sitter.wasm'],
-    ['node_modules/web-tree-sitter/tree-sitter.wasm', 'dist/mcp/tree-sitter.wasm'],
+    [path.join(nodeModulesDir, 'web-tree-sitter/tree-sitter.wasm'), path.join(distDir, 'extension/tree-sitter.wasm')],
+    [path.join(nodeModulesDir, 'web-tree-sitter/tree-sitter.wasm'), path.join(distDir, 'mcp/tree-sitter.wasm')],
     ...Object.values(languages).filter(language => language.grammar).filter((language, index, all) => all.findIndex(other => other.grammar === language.grammar) === index).map(language => [
-        `node_modules/${language.wasm || `tree-sitter-wasms/out/tree-sitter-${language.grammar}.wasm`}`,
-        `dist/wasm/tree-sitter-${language.grammar}.wasm`
+        path.join(nodeModulesDir, language.wasm || `tree-sitter-wasms/out/tree-sitter-${language.grammar}.wasm`),
+        path.join(distDir, `wasm/tree-sitter-${language.grammar}.wasm`)
     ]),
 ];
 
@@ -48,7 +51,7 @@ function copyWasmAssets() {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(src, dest);
     }
-    console.log('[assets] wasm files copied to dist/');
+    console.log(`[assets] wasm files copied to ${distDir}`);
 }
 
 /** 확장과 stdio 서버를 별도 번들로 생성한다. */
@@ -61,7 +64,9 @@ async function main() {
         sourcemap: !production,
         sourcesContent: false,
         platform: 'node',
-        outfile: 'dist/extension/extension.js',
+        nodePaths: [nodeModulesDir],
+        define: { 'process.env.LIGHTWEIGHT_GRAPH_VERSION': JSON.stringify(pkg.version) },
+        outfile: path.join(distDir, 'extension/extension.js'),
         external: ['vscode'],
         logLevel: 'silent',
         plugins: [
@@ -77,7 +82,9 @@ async function main() {
         sourcemap: !production,
         sourcesContent: false,
         platform: 'node',
-        outfile: 'dist/mcp/server.js',
+        nodePaths: [nodeModulesDir],
+        define: { 'process.env.LIGHTWEIGHT_GRAPH_VERSION': JSON.stringify(pkg.version) },
+        outfile: path.join(distDir, 'mcp/server.js'),
         external: [],
         logLevel: 'silent',
         plugins: [

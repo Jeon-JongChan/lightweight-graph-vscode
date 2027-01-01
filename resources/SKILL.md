@@ -16,7 +16,8 @@ description: Lightweight Graph MCP로 코드 그래프를 생성하고 심볼, �
 - `get_index_status({ project_path })`: 대상 프로젝트의 그래프 생성 여부(`Ready` / `NotBuilt`) 및 산출물 경로 확인
 - `build_index({ project_path })`: 대상 프로젝트의 코드 그래프 생성·갱신 (`.tools/.graphify/graph.json`, `GRAPH_REPORT.md`, `graph.html` 생성)
 - `get_project_overview({ project_path })`: 파일·심볼·관계·커뮤니티 수 및 상위 핵심 심볼 요약
-- `query_graph({ question, mode: "bfs" | "dfs", depth, max_nodes, project_path })`: 키워드·질문과 연관된 시드 노드로부터 주변 서브그래프 문맥 탐색
+- `query_graph({ question, seeds?, mode: "bfs" | "dfs", depth, max_nodes, project_path })`: 키워드·질문과 연관된 시드 노드로부터 주변 서브그래프 문맥 탐색
+  - 고유한 시작 노드를 이미 알면 `seeds: ["src/pay.ts::charge"]`를 사용한다. 모호한 이름이나 없는 이름은 추측하지 않으므로 `seedIssues`와 후보 ID를 확인한다.
 - `shortest_path({ source, target, max_hops, project_path })`: 두 심볼 또는 파일 사이의 최단 연결 경로(BFS) 탐색
 - `get_god_nodes({ top_n, project_path })`: 가장 연결이 집중된 핵심 추상화 심볼(God Nodes) 조회
 - `get_communities({ community_id, project_path })`: 모듈 커뮤니티 목록, 응집도(Cohesion), 소속 심볼 조회

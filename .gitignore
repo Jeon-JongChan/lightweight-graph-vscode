@@ -35,19 +35,14 @@ coverage/
 !.build/*.cmd
 .build/activate.ps1
 
-# .tools 포터블 빌드 환경
-.tools/.build/*
-!.tools/.build/*.ps1
-!.tools/.build/*.sh
-!.tools/.build/*.md
-!.tools/.build/*.cmd
-.tools/.build/activate.ps1
+# .tools 내부 산출물 제외 및 추적 대상 스크립트만 허용
+.tools/*
+!.tools/setup.ps1
+!.tools/build.ps1
 
-# Graphify 생성 데이터
-.tools/.graphify/
-
-# 로컬 테스트 작업물 및 생성 fixture
-.tools/.test/
+# 로컬 작업 문서 및 임시 백업
+.docs/
+.mcp-trash/
 
 # 편집기 임시 파일
 .idea/

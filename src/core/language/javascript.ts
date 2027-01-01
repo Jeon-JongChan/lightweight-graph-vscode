@@ -23,7 +23,7 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
             return { name: arrowFunctionName(node) || (isDefault ? 'default' : ''), kind: ['public_field_definition', 'field_definition'].includes(node.parent?.type) ? 'method' : 'function', ...exports };
         if (node.type === 'variable_declarator') {
             const value = node.childForFieldName('value');
-            if (value && !['arrow_function', 'function_expression', 'generator_function'].includes(value.type) && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) && !this.isInsideFunctionLike(node))
+            if (value && !['arrow_function', 'function_expression', 'generator_function'].includes(value.type) && /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(name) && !this.isInsideFunctionLike(node))
                 return { name, kind: 'variable' };
         }
         return null;
@@ -158,7 +158,7 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
                     return relations;
                 }
                 const ctorName = parts.pop() || '';
-                if (ctorName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(ctorName)) {
+                if (ctorName && /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(ctorName)) {
                     const callerName = (this.getScope(node) || 'global');
                     relations.push({
                         id: `${filePath}::call::${callerName}->${ctorName}@${node.startIndex}`,
@@ -208,14 +208,14 @@ export class JavascriptAnalyzer extends AstLanguageAnalyzer {
                     }
                     const objParts = objText.replace(/^this\./, '').split('.');
                     const lastReceiver = objParts[objParts.length - 1]?.trim();
-                    const rawRec = objText === 'this' ? 'this' : (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(lastReceiver) ? lastReceiver : 'member');
+                    const rawRec = objText === 'this' ? 'this' : (/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(lastReceiver) ? lastReceiver : 'member');
                     // new Store().get()도 필드·파라미터와 동일한 생성자 타입 증거를 사용한다.
                     receiver = objectNode?.type === 'new_expression'
                         ? objectNode.childForFieldName('constructor')?.text?.replace(/<.*>$/, '').trim()
                         : lookupReceiverType(callerName, rawRec, receiverTypes, objText.startsWith('this.'));
                 }
                 // 멤버 이름만으로 내장 함수를 판별하면 사용자 정의 get/set/resolve 호출도 사라진다.
-                if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(funcName)) {
+                if (/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(funcName)) {
                     const shadowScope = !receiver ? findLexicalBinding(callerName, funcName, receiverTypes) : undefined;
                     relations.push({
                         id: `${filePath}::call::${callerName}->${funcName}@${node.startIndex}`,

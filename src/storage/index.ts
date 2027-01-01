@@ -7,13 +7,60 @@ import { ImportResolver } from '../core/imports';
 import { RelationResolver } from '../core/resolution';
 import * as path from 'path';
 
-/** 파일 내용이 변경되지 않았을 때 Tree-sitter WASM 재파싱을 건너뛰기 위한 프로세스 내 AST 캐시이다. */
-const rawAstCache = new Map<string, {
+const MAX_AST_CACHE_ENTRIES = 5000;
+export const MAX_AST_CACHE_BYTES = 64 * 1024 * 1024; // 64MiB 원문 보관 상한
+
+interface AstCacheEntry {
+    root: string;
     content: string;
+    bytes: number;
     hasError: boolean;
     symbols: SymbolInfo[];
     relations: Relation[];
-}>();
+}
+
+/** 파일 내용이 변경되지 않았을 때 Tree-sitter WASM 재파싱을 건너뛰기 위한 프로세스 내 AST 캐시이다. */
+const rawAstCache = new Map<string, AstCacheEntry>();
+let rawAstCacheBytes = 0;
+
+/** 전역 AST 캐시에 항목을 LRU 순서와 바이트 상한 내에서 저장한다. */
+function putRawAstCache(filePath: string, entry: AstCacheEntry): void {
+    const prev = rawAstCache.get(filePath);
+    if (prev) {
+        rawAstCacheBytes -= prev.bytes;
+        rawAstCache.delete(filePath);
+    }
+    if (entry.bytes > MAX_AST_CACHE_BYTES) {
+        return;
+    }
+    while (rawAstCache.size >= MAX_AST_CACHE_ENTRIES || rawAstCacheBytes + entry.bytes > MAX_AST_CACHE_BYTES) {
+        const oldestKey = rawAstCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = rawAstCache.get(oldestKey);
+        if (oldest) rawAstCacheBytes -= oldest.bytes;
+        rawAstCache.delete(oldestKey);
+    }
+    rawAstCache.set(filePath, entry);
+    rawAstCacheBytes += entry.bytes;
+}
+
+/** 닫힌 프로젝트에 속한 AST 캐시 항목만 제거하고 다른 활성 프로젝트 항목은 유지한다. */
+export function evictProjectAstCache(workspaceRoot: string): void {
+    const normalizedRoot = fs.existsSync(workspaceRoot) ? fs.realpathSync(workspaceRoot) : path.resolve(workspaceRoot);
+    const prefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : normalizedRoot + path.sep;
+    for (const [key, entry] of rawAstCache.entries()) {
+        if (entry.root === normalizedRoot || key === normalizedRoot || key.startsWith(prefix)) {
+            rawAstCacheBytes -= entry.bytes;
+            rawAstCache.delete(key);
+        }
+    }
+    if (rawAstCacheBytes < 0) rawAstCacheBytes = 0;
+}
+
+/** 현재 프로세스 내 AST 캐시의 항목 수와 원문 바이트 사용량을 반환한다. */
+export function getAstCacheStats(): { entries: number; bytes: number; maxBytes: number } {
+    return { entries: rawAstCache.size, bytes: rawAstCacheBytes, maxBytes: MAX_AST_CACHE_BYTES };
+}
 
 /** AST에서 추출한 프로젝트 심볼과 관계를 관리한다. */
 export class GraphIndex {
@@ -25,10 +72,13 @@ export class GraphIndex {
     private workspaceRoot: string;
     private indexedContents = new Map<string, string>();
     private trackedFiles = new Set<string>();
+    private loadedFromCache = false;
+    private normalizedRoot: string;
 
     /** 프로젝트 캐시와 파서의 자산 경로를 설정한다. */
     constructor(workspaceRoot: string, extensionPath?: string) {
         this.workspaceRoot = workspaceRoot;
+        this.normalizedRoot = fs.existsSync(workspaceRoot) ? fs.realpathSync(workspaceRoot) : path.resolve(workspaceRoot);
         this.cache = new GraphCache(workspaceRoot);
         this.data = { version: '1.0', files: [], symbols: {}, relations: {}, extractedRelations: {} };
         this.extensionPath = extensionPath;
@@ -38,6 +88,7 @@ export class GraphIndex {
     public async initialize(loadCache = true): Promise<void> {
         await this.parser.initialize(this.extensionPath, []);
         const loaded = loadCache ? await this.cache.load() : null;
+        this.loadedFromCache = loaded !== null;
         if (loaded) {
             this.data = loaded;
             this.data.files ||= [...new Set([...Object.values(loaded.symbols).map(symbol => symbol.filePath),
@@ -86,17 +137,15 @@ export class GraphIndex {
             } else {
                 await this.parser.initialize(this.extensionPath, [language]);
                 const { symbols, relations, hasError } = analyzeFile(language, content, filePath, this.parser);
-                if (rawAstCache.size >= 5000 && !rawAstCache.has(filePath)) {
-                    const oldestKey = rawAstCache.keys().next().value;
-                    if (oldestKey !== undefined) rawAstCache.delete(oldestKey);
-                }
                 entry = {
+                    root: this.normalizedRoot,
                     content,
+                    bytes: Buffer.byteLength(content, 'utf8'),
                     hasError,
                     symbols: symbols.map(s => ({ ...s })),
                     relations: relations.map(r => ({ ...r }))
                 };
-                rawAstCache.set(filePath, entry);
+                putRawAstCache(filePath, entry);
             }
 
             this.removeFileEntries(filePath);
@@ -128,11 +177,18 @@ export class GraphIndex {
         await this.cache.save(this.data);
     }
 
-    /** 파일의 심볼과 관계를 제거한 스냅샷을 저장한다. */
-    public async removeFile(filePath: string): Promise<void> {
+    /** 기존 캐시 스냅샷이 정상 로드되었는지 반환한다. */
+    public hasLoadedCache(): boolean {
+        return this.loadedFromCache;
+    }
+
+    /** 파일의 심볼과 관계를 제거한다. skipSave가 true이면 해석·저장을 호출자에게 위임한다. */
+    public async removeFile(filePath: string, skipSave = false): Promise<void> {
         this.removeFileEntries(filePath);
-        this.resolveRelations();
-        await this.cache.save(this.data);
+        if (!skipSave) {
+            this.resolveRelations();
+            await this.cache.save(this.data);
+        }
     }
 
     /** 메모리에서 특정 파일에 속한 항목을 제거한다. */

@@ -1,12 +1,49 @@
+import { publishSnapshot } from './publish';
 import * as fs from 'fs';
 import * as path from 'path';
-import { GraphData, Relation } from '../common/types';
+import { GraphData, Position, Range, Relation, SymbolInfo } from '../common/types';
+import languages from '../common/languages.json';
+
+const VALID_SYMBOL_KINDS = new Set(['class', 'function', 'method', 'module', 'interface', 'variable']);
+
+/** 줄·열 위치 객체가 음이 아닌 정수 좌표를 가지는지 검사한다. */
+function isPosition(value: unknown): value is Position {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const pos = value as Record<string, unknown>;
+    return Number.isInteger(pos.line) && (pos.line as number) >= 0 &&
+        Number.isInteger(pos.character) && (pos.character as number) >= 0;
+}
+
+/** 시작·끝 위치 범위 객체의 내부 구조를 검사한다. */
+function isRange(value: unknown): value is Range {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const range = value as Record<string, unknown>;
+    return isPosition(range.start) && isPosition(range.end);
+}
+
+/** 심볼 레코드의 키 일치, 종류, 언어, 필수 위치 정보를 검증한다. */
+function isSymbolRecord(value: unknown): value is Record<string, SymbolInfo> {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.entries(value).every(([id, symbol]) => symbol && typeof symbol === 'object' && !Array.isArray(symbol) &&
+            symbol.id === id &&
+            typeof symbol.name === 'string' &&
+            typeof symbol.filePath === 'string' &&
+            VALID_SYMBOL_KINDS.has(symbol.kind) &&
+            typeof symbol.language === 'string' &&
+            Object.prototype.hasOwnProperty.call(languages, symbol.language) &&
+            isRange(symbol.range) &&
+            (symbol.documentation === undefined || typeof symbol.documentation === 'string') &&
+            (symbol.exportNames === undefined || Array.isArray(symbol.exportNames) && symbol.exportNames.every((name: unknown) => typeof name === 'string'))));
+}
 
 /** 해석 결과와 원시 관계에 동일한 캐시 입력 검증을 적용한다. */
 function isRelationRecord(value: unknown): value is Record<string, Relation> {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
-        Object.entries(value).every(([id, relation]) => relation && relation.id === id &&
+        Object.entries(value).every(([id, relation]) => relation && typeof relation === 'object' && !Array.isArray(relation) &&
+            relation.id === id &&
             typeof relation.sourceId === 'string' && typeof relation.targetId === 'string' &&
+            (relation.confidenceScore === undefined || (typeof relation.confidenceScore === 'number' && Number.isFinite(relation.confidenceScore))) &&
+            (relation.range === undefined || isRange(relation.range)) &&
             (relation.receiver === undefined || typeof relation.receiver === 'string') &&
             (relation.bindingScope === undefined || typeof relation.bindingScope === 'string') &&
             (relation.lexicalBinding === undefined || typeof relation.lexicalBinding === 'string') &&
@@ -35,13 +72,10 @@ export class GraphCache {
     /** 기존 캐시를 보존하면서 완성된 JSON으로 교체한다. */
     public async save(data: GraphData): Promise<void> {
         fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
-        const temporaryPath = `${this.cachePath}.tmp`;
-        // 기계가 읽는 캐시이므로 들여쓰기를 생략해 대형 그래프의 직렬화 시간과 파일 크기를 줄인다.
-        fs.writeFileSync(temporaryPath, JSON.stringify(data), 'utf-8');
-        fs.renameSync(temporaryPath, this.cachePath);
+        await publishSnapshot(this.cachePath, JSON.stringify(data));
     }
 
-    /** 새 캐시가 없을 때만 이전 경로를 읽고 잘못된 구조를 거부한다. */
+    /** 새 캐시가 없을 때만 이전 경로를 읽고 잘못된 구조나 초기화 스냅샷을 거부한다. */
     public async load(): Promise<GraphData | null> {
         try {
             let content: string;
@@ -52,14 +86,14 @@ export class GraphCache {
                 content = await fs.promises.readFile(this.legacyPath, 'utf-8');
             }
             const data = JSON.parse(content) as GraphData;
+            if (data && data.version === '1.0' && data.cleared === true) {
+                return null;
+            }
             if (data && data.version === '1.0' && data.symbols && data.relations &&
                 (data.files === undefined || Array.isArray(data.files) && data.files.every(file => typeof file === 'string')) &&
-                typeof data.symbols === 'object' && !Array.isArray(data.symbols) &&
+                isSymbolRecord(data.symbols) &&
                 isRelationRecord(data.relations) &&
-                (data.extractedRelations === undefined || isRelationRecord(data.extractedRelations)) &&
-                Object.values(data.symbols).every(symbol => symbol && typeof symbol.id === 'string' &&
-                    (symbol.exportNames === undefined || Array.isArray(symbol.exportNames) && symbol.exportNames.every(name => typeof name === 'string')) &&
-                    typeof symbol.name === 'string' && typeof symbol.filePath === 'string')) {
+                (data.extractedRelations === undefined || isRelationRecord(data.extractedRelations))) {
                 return data;
             } else {
                 console.error('Graph MCP: 캐시 형식이 올바르지 않습니다. 다시 생성하세요.');
@@ -70,8 +104,8 @@ export class GraphCache {
         return null;
     }
 
-    /** 이전 캐시로 되돌아가지 않도록 빈 스냅샷으로 초기화한다. */
+    /** 이전 캐시로 되돌아가지 않도록 명시적 초기화 스냅샷을 기록한다. */
     public async clear(): Promise<void> {
-        await this.save({ version: '1.0', symbols: {}, relations: {} });
+        await this.save({ version: '1.0', cleared: true, symbols: {}, relations: {} });
     }
 }

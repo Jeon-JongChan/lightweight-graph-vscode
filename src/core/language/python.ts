@@ -58,7 +58,7 @@ export class PythonAnalyzer extends AstLanguageAnalyzer {
                 const fieldName = leftText.slice(5).trim();
                 receiverTypes.set(`${ownerClass}::${fieldName}`, resolvedType || 'member');
             }
-            else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(leftText)) {
+            else if (/^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(leftText)) {
                 receiverTypes.set(`${scope}::${leftText}`, resolvedType || 'member');
             }
         }
@@ -104,7 +104,7 @@ export class PythonAnalyzer extends AstLanguageAnalyzer {
                     const rawRec = objText === 'self' ? 'this' : objText.replace(/^self\./, '').split('.').pop()?.trim();
                     receiver = lookupReceiverType(callerName, rawRec, receiverTypes, objText.startsWith('self.'));
                 }
-                if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(funcName)) {
+                if (/^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(funcName)) {
                     const shadowScope = !receiver ? findLexicalBinding(callerName, funcName, receiverTypes) : undefined;
                     relations.push({
                         id: `${filePath}::call::${callerName}->${funcName}@${node.startIndex}`,
@@ -122,7 +122,7 @@ export class PythonAnalyzer extends AstLanguageAnalyzer {
         else if (node.type === 'type') {
             const callerName = (this.getScope(node) || 'global');
             if (callerName !== 'global') {
-                const tokens = node.text.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+                const tokens = node.text.match(/[\p{ID_Start}_][\p{ID_Continue}]*/gu) || [];
                 const callerShort = callerName.split('::').pop();
                 for (const token of tokens) {
                     if (!BUILTIN_TYPE_NAMES.has(token) && !BUILTIN_CALL_NAMES.has(token) && token !== callerShort) {

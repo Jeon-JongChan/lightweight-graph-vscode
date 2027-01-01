@@ -2,7 +2,9 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { execFile } from 'child_process';
 import { GraphMcpServerProvider } from './mcp-provider';
-import { WorkspaceManager } from './workspace';
+import { openLocalGraphService } from './local-service';
+import { WorkspaceManager, MakeMcp } from './workspace';
+import { APP_VERSION } from '../common/config';
 
 /** 그래프 생성과 실시간 감시(Watch), MCP 관리를 상태표시줄에 등록한다. */
 export function activate(context: vscode.ExtensionContext): void {
@@ -11,30 +13,49 @@ export function activate(context: vscode.ExtensionContext): void {
     statusBar.tooltip = '프로젝트 그래프 생성 / 실시간 감시(Watch) / MCP 서버 시작·중지 / Antigravity·Codex 연결 / Llama Agent';
     statusBar.accessibilityInformation = { label: 'Graph MCP 빠른 실행' };
     context.subscriptions.push(statusBar);
-    const manager = new WorkspaceManager(context, statusBar);
+    const output=vscode.window.createOutputChannel('Graph MCP');
+    // A listening local server is not a connected VS Code client. Never start a private host command.
+    const makeMcp:MakeMcp=async (root,signal)=>{
+        if(!registered || !vscode.McpHttpServerDefinition)throw Error('VS Code의 MCP 공급자를 사용할 수 없습니다.');
+        if(signal.aborted || !vscode.workspace.isTrusted || vscode.env?.remoteName)throw Error('승인된 로컬 작업 폴더가 아닙니다.');
+        const service=await openLocalGraphService(root);
+        try {
+            if(signal.aborted || !vscode.workspace.isTrusted)throw Error('프로젝트의 MCP 시작이 취소됐습니다.');
+            const definition=new vscode.McpHttpServerDefinition('Lightweight Graph MCP · '+root,
+                vscode.Uri.parse(service.url),{Authorization:service.authorization},APP_VERSION);
+            return {definition,status:'listening',dispose(){void service.dispose();}};
+        } catch(error){await service.dispose();throw error;}
+    };
+    let registered=false;
+    const manager:WorkspaceManager = new WorkspaceManager(context,statusBar,makeMcp,()=>provider.refresh(),output);
+    const provider:GraphMcpServerProvider = new GraphMcpServerProvider(()=>manager.definitions());
+    context.subscriptions.push(manager,provider,output);
+    try {
+        if(vscode.lm?.registerMcpServerDefinitionProvider){
+            context.subscriptions.push(vscode.lm.registerMcpServerDefinitionProvider('lightweight-graph-mcp',provider));
+            registered=true;
+        }
+    }catch(e){output.appendLine(String(e));}
     manager.initialize();
-    context.subscriptions.push(manager);
     context.subscriptions.push(
         vscode.commands.registerCommand('graph-mcp.buildIndex', () => manager.buildIndex()),
         // 완성 후 교체하므로 재생성 전에 기존 캐시를 지울 필요가 없다.
         vscode.commands.registerCommand('graph-mcp.rebuildIndex', () => manager.buildIndex()),
-        vscode.commands.registerCommand('graph-mcp.toggleWatch', () => manager.toggleWatch()),
+        vscode.commands.registerCommand('graph-mcp.toggleWatch', () => manager.setFeature('watch')),
         vscode.commands.registerCommand('graph-mcp.clearCache', () => manager.clearCache()),
         vscode.commands.registerCommand('graph-mcp.showStatus', () =>
             vscode.window.showInformationMessage(`Graph MCP 색인 상태: ${statusBar.text}`)),
-        vscode.commands.registerCommand('graph-mcp.openLogs', () =>
-            vscode.commands.executeCommand('workbench.action.showLogs')),
-        vscode.commands.registerCommand('graph-mcp.manageMcp', async () => {
-            try {
-                // shortcut: 설치 버전에서 확인한 내부 명령이다. 제거되면 MCP 관리 진입 경로를 갱신한다.
-                await vscode.commands.executeCommand('workbench.mcp.listServer');
-            } catch (error) {
-                vscode.window.showErrorMessage(`MCP 관리 화면을 열지 못했습니다. 확장 보기의 MCP 서버를 확인하세요. ${error}`);
-            }
-        }),
+        vscode.commands.registerCommand('graph-mcp.openLogs', () => output.show()),
+        vscode.commands.registerCommand('graph-mcp.manageMcp', () => manager.manage('mcp')),
+        vscode.commands.registerCommand('graph-mcp.manageWatch', () => manager.manage('watch')),
+        vscode.commands.registerCommand('graph-mcp.startWatch', () => manager.setFeature('watch',true)),
+        vscode.commands.registerCommand('graph-mcp.stopWatch', () => manager.setFeature('watch',false)),
+        vscode.commands.registerCommand('graph-mcp.startMcp', () => manager.setFeature('mcp',true)),
+        vscode.commands.registerCommand('graph-mcp.stopMcp', () => manager.setFeature('mcp',false)),
         vscode.commands.registerCommand('graph-mcp.setupAgents', async () => {
             try {
-                const scriptPath = path.join(context.extensionPath, 'tools', 'config-graph-mcp.ps1');
+                if(!vscode.workspace.isTrusted)throw Error('신뢰한 작업 영역에서만 전역 연결을 설정할 수 있습니다.');
+                const scriptPath = path.join(context.extensionPath, 'resources', 'config-graph-mcp.ps1');
                 await new Promise<void>((resolve, reject) => {
                     execFile('powershell.exe', ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-Action', 'Setup', '-NodePath', process.execPath],
                         { windowsHide: true, encoding: 'utf8' },
@@ -46,15 +67,10 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         }),
         vscode.commands.registerCommand('graph-mcp.quickActions', async () => {
-            const watching = manager.isWatching();
             const selected = await vscode.window.showQuickPick([
                 { label: '$(type-hierarchy) 현재 프로젝트 그래프 생성·갱신', command: 'graph-mcp.buildIndex' },
-                { label: '$(server) MCP 서버 시작·중지', description: 'Lightweight Graph MCP 선택 → 시작 또는 중지', command: 'graph-mcp.manageMcp' },
-                {
-                    label: watching ? '$(eye-closed) 실시간 감시(Watch) 중지' : '$(eye) 실시간 감시(Watch) 시작',
-                    description: watching ? '현재 감시 중 · 클릭하면 자동 갱신을 중지합니다' : '파일 변경 시 디바운스 후 코드 그래프 자동 갱신 (Graphify Watch)',
-                    command: 'graph-mcp.toggleWatch'
-                },
+                { label: '$(server) MCP 켜기·끄기', description: '프로젝트별 서버 제공 설정', command: 'graph-mcp.manageMcp' },
+                { label: '$(eye) Watch 켜기·끄기', description:'프로젝트별 실시간 감시 설정', command:'graph-mcp.manageWatch' },
                 { label: '$(comment-discussion) Llama Agent 열기', command: 'extension.showLlamaWebview' },
                 { label: '$(plug) Antigravity · Codex 전역 MCP/스킬 연결', description: '언제든 바로 쓸 수 있도록 전역 설정 자동 등록', command: 'graph-mcp.setupAgents' }
             ], { placeHolder: 'Graph MCP 빠른 실행' });
@@ -68,16 +84,6 @@ export function activate(context: vscode.ExtensionContext): void {
             } catch (error) { vscode.window.showErrorMessage(`Graph MCP: 실행 실패. ${error}`); }
         })
     );
-    try {
-        if (vscode.lm?.registerMcpServerDefinitionProvider) {
-            const provider = new GraphMcpServerProvider(context);
-            context.subscriptions.push(provider,
-                vscode.lm.registerMcpServerDefinitionProvider('lightweight-graph-mcp', provider));
-        } else { vscode.window.showWarningMessage('Graph MCP: MCP 지원 버전으로 VS Code를 업데이트하세요.'); }
-    } catch (error) {
-        // MCP 등록 실패가 독립적인 그래프 생성 메뉴까지 비활성화하지 않게 한다.
-        vscode.window.showErrorMessage(`Graph MCP: MCP 등록 실패. 그래프 생성 메뉴는 사용할 수 있습니다. ${error}`);
-    }
 }
 /** 구독한 자원은 VS Code가 자동으로 정리한다. */
 export function deactivate(): void {}

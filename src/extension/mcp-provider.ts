@@ -1,30 +1,20 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
-
-/** 로컬 프로젝트마다 독립적인 MCP 서버 정의를 제공한다. */
+/** Only definitions of currently enabled, trusted local roots are published. */
 export class GraphMcpServerProvider implements vscode.McpServerDefinitionProvider {
-    private readonly changed = new vscode.EventEmitter<void>();
-    public readonly onDidChangeMcpServerDefinitions = this.changed.event;
-    private readonly subscriptions: vscode.Disposable[];
-    /** 폴더와 신뢰 상태 변경 시 서버 정의를 다시 알린다. */
-    constructor(private readonly context: vscode.ExtensionContext) {
-        this.subscriptions = [
-            vscode.workspace.onDidChangeWorkspaceFolders(() => this.changed.fire()),
-            vscode.workspace.onDidGrantWorkspaceTrust(() => this.changed.fire())
-        ];
+    private changed=new vscode.EventEmitter<void>();
+    public readonly onDidChangeMcpServerDefinitions=this.changed.event;
+    constructor(private get:()=>vscode.McpServerDefinition[]){}
+    public refresh(){this.changed.fire();}
+    public provideMcpServerDefinitions(){
+        if(!vscode.workspace.isTrusted)return [];
+        // Discovery can be cached by a host. Supply the ephemeral credential only during resolution.
+        return this.get().map(d=>d instanceof vscode.McpHttpServerDefinition
+            ?new vscode.McpHttpServerDefinition(d.label,d.uri,{},d.version):d);
     }
-    /** 서버에 고정된 루트만 전달하여 임의 폴더 색인을 막는다. */
-    public provideMcpServerDefinitions(): vscode.McpServerDefinition[] {
-        if (!vscode.workspace.isTrusted) return [];
-        const folders = (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file');
-        const script = path.join(this.context.extensionPath, 'dist', 'mcp', 'server.js');
-        return folders.map(folder => new vscode.McpStdioServerDefinition(
-            folders.length === 1 ? 'Lightweight Graph MCP' : `Lightweight Graph MCP — ${folder.name}`,
-            process.execPath, [script, folder.uri.fsPath], { ELECTRON_RUN_AS_NODE: '1' }, '1.0.1'));
+    public resolveMcpServerDefinition(server:vscode.McpServerDefinition, token?:vscode.CancellationToken){
+        // The API may deserialize a fresh object; always return our current definition, never incoming commands/headers.
+        if(token?.isCancellationRequested || !vscode.workspace.isTrusted)return undefined;
+        return this.get().find(d=>d.label===server.label && (!(d instanceof vscode.McpHttpServerDefinition) || (server instanceof vscode.McpHttpServerDefinition && d.uri.toString()===server.uri.toString())));
     }
-    /** 이벤트 구독과 emitter를 해제한다. */
-    public dispose(): void {
-        for (const subscription of this.subscriptions) subscription.dispose();
-        this.changed.dispose();
-    }
+    public dispose(){this.changed.dispose();}
 }

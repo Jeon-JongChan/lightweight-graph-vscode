@@ -1,6 +1,23 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
+/** package.json의 버전을 단일 진실 원천으로 읽어 반환한다. */
+function readPackageVersion(): string {
+    if (process.env.LIGHTWEIGHT_GRAPH_VERSION) return process.env.LIGHTWEIGHT_GRAPH_VERSION;
+    try {
+        const pkgPath = path.resolve(__dirname, '../../package.json');
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (typeof parsed.version === 'string' && parsed.version) return parsed.version;
+    } catch { /* 런타임 조회 실패 시 기본값 사용 */ }
+    return '0.0.0';
+}
+
+export const APP_VERSION = readPackageVersion();
+
 export const DEFAULT_EXCLUDED_FOLDERS = [
     '.git',
     '.tools',
+    '.graphify',
     '.mcp',
     '.test',
     '.build',
@@ -17,18 +34,3 @@ export const DEFAULT_EXCLUDED_FOLDERS = [
 ];
 
 export const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024; // 2MB
-export const DEFAULT_MAX_DEPTH = 2;
-export const DEFAULT_MAX_NODES = 30;
-export const DEFAULT_MAX_CHARS = 10000;
-
-export interface ExtensionConfig {
-    autoIndex: boolean;
-    excludedFolders: string[];
-    maxFileSize: number;
-}
-
-export const defaultConfig: ExtensionConfig = {
-    autoIndex: false,
-    excludedFolders: DEFAULT_EXCLUDED_FOLDERS,
-    maxFileSize: MAX_FILE_SIZE_BYTES
-};

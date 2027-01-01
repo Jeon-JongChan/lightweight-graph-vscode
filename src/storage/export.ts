@@ -1,3 +1,4 @@
+import { publishSnapshot } from './publish';
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
@@ -479,35 +480,120 @@ export function buildExportedGraph(data: GraphData, root: string = '') {
     }
     surprisingConnections.sort((a, b) => b.surpriseScore - a.surpriseScore || a.source.localeCompare(b.source));
 
-    // 6. 파일 간 순환 임포트(Import Cycles) 탐지
+    // 6. 파일 간 순환 임포트(Import Cycles) 탐지 — Tarjan SCC로 임의 길이의 순환 그룹을 누락 없이 추출한다.
     const importAdj = new Map<string, string[]>();
     for (const link of links) {
         if (link.relation === 'imports' && fileSet.has(link.source) && fileSet.has(link.target)) {
             const list = importAdj.get(link.source) || [];
-            list.push(link.target);
+            if (!list.includes(link.target)) list.push(link.target);
             importAdj.set(link.source, list);
         }
     }
     const importCycles: string[][] = [];
-    const seenCycles = new Set<string>();
-    // shortcut: 조밀한 임포트 그래프의 경로 열거 폭발을 막는 탐색 20만 회·보고 100개 상한이다. 누락 보고가 문제되면 SCC 기반 탐지로 바꾼다.
-    let budget = 200_000;
-    for (const startFile of [...fileSet].sort()) {
-        const stack: Array<{ current: string; path: string[] }> = [{ current: startFile, path: [startFile] }];
-        while (stack.length > 0 && budget-- > 0 && importCycles.length < 100) {
-            const { current, path: curPath } = stack.pop()!;
-            for (const next of importAdj.get(current) || []) {
-                if (next === startFile && curPath.length > 1) {
-                    const cycleKey = [...curPath].sort().join('->');
-                    if (!seenCycles.has(cycleKey)) {
-                        seenCycles.add(cycleKey);
-                        importCycles.push([...curPath, startFile]);
+    const sortedFiles = [...fileSet].sort();
+    for (const list of importAdj.values()) list.sort();
+
+    // 반복적 Tarjan SCC로 깊은 호출 스택 없이 상호 도달 가능한 파일 그룹을 찾는다.
+    let nextIndex = 0;
+    const indices = new Map<string, number>();
+    const lowlink = new Map<string, number>();
+    const onStack = new Set<string>();
+    const tarjanStack: string[] = [];
+    const sccs: string[][] = [];
+
+    for (const rootFile of sortedFiles) {
+        if (indices.has(rootFile)) continue;
+        const callStack: Array<{ node: string; edgeIdx: number }> = [{ node: rootFile, edgeIdx: 0 }];
+        indices.set(rootFile, nextIndex);
+        lowlink.set(rootFile, nextIndex);
+        nextIndex++;
+        tarjanStack.push(rootFile);
+        onStack.add(rootFile);
+
+        while (callStack.length > 0) {
+            const frame = callStack[callStack.length - 1];
+            const neighbors = importAdj.get(frame.node) || [];
+            if (frame.edgeIdx < neighbors.length) {
+                const next = neighbors[frame.edgeIdx++];
+                if (!indices.has(next)) {
+                    indices.set(next, nextIndex);
+                    lowlink.set(next, nextIndex);
+                    nextIndex++;
+                    tarjanStack.push(next);
+                    onStack.add(next);
+                    callStack.push({ node: next, edgeIdx: 0 });
+                } else if (onStack.has(next)) {
+                    lowlink.set(frame.node, Math.min(lowlink.get(frame.node)!, indices.get(next)!));
+                }
+            } else {
+                callStack.pop();
+                if (callStack.length > 0) {
+                    const parent = callStack[callStack.length - 1].node;
+                    lowlink.set(parent, Math.min(lowlink.get(parent)!, lowlink.get(frame.node)!));
+                }
+                if (lowlink.get(frame.node) === indices.get(frame.node)) {
+                    const comp: string[] = [];
+                    let w: string;
+                    do {
+                        w = tarjanStack.pop()!;
+                        onStack.delete(w);
+                        comp.push(w);
+                    } while (w !== frame.node);
+                    if (comp.length > 1 || (importAdj.get(frame.node) || []).includes(frame.node)) {
+                        comp.sort();
+                        sccs.push(comp);
                     }
-                // 각 순환은 가장 작은 파일에서 한 번만 찾으므로 시작 파일보다 작은 파일은 건너뛴다.
-                } else if (next > startFile && !curPath.includes(next) && curPath.length < 6) {
-                    stack.push({ current: next, path: [...curPath, next] });
                 }
             }
+        }
+    }
+
+    // 각 SCC에서 실제 임포트 간선으로 이어진 대표 단순 순환 경로를 최단 경로(BFS)로 추출한다.
+    sccs.sort((a, b) => a[0].localeCompare(b[0]));
+    const MAX_REPORTED_CYCLES = 100;
+    let cycleBudget = 200_000;
+    for (const comp of sccs) {
+        if (importCycles.length >= MAX_REPORTED_CYCLES || cycleBudget <= 0) break;
+        const compSet = new Set(comp);
+        const start = comp[0];
+        if (comp.length === 1) {
+            importCycles.push([start, start]);
+            continue;
+        }
+        // start에서 출발해 SCC 내부 간선만 따라 다시 start로 돌아오는 최단 단순 순환을 찾는다.
+        const parent = new Map<string, string>();
+        const queue: string[] = [];
+        let foundEnd: string | null = null;
+        for (const next of importAdj.get(start) || []) {
+            if (!compSet.has(next) || next === start) continue;
+            parent.set(next, start);
+            queue.push(next);
+        }
+        for (let head = 0; head < queue.length && !foundEnd && cycleBudget-- > 0; head++) {
+            const cur = queue[head];
+            for (const next of importAdj.get(cur) || []) {
+                if (!compSet.has(next)) continue;
+                if (next === start) {
+                    foundEnd = cur;
+                    break;
+                }
+                if (!parent.has(next)) {
+                    parent.set(next, cur);
+                    queue.push(next);
+                }
+            }
+        }
+        if (foundEnd) {
+            const cycle: string[] = [start];
+            let cur: string | undefined = foundEnd;
+            const rev: string[] = [];
+            while (cur && cur !== start) {
+                rev.push(cur);
+                cur = parent.get(cur);
+            }
+            rev.reverse();
+            cycle.push(...rev, start);
+            importCycles.push(cycle);
         }
     }
 
@@ -653,17 +739,44 @@ function isVisible(n) {
 }
 
 function stepPhysics() {
-  for (let iter = 0; iter < 50; iter++) {
-    for (let i = 0; i < simNodes.length; i++) {
+  const n = simNodes.length;
+  if (n > 5000) return;
+  const iterations = n > 1500 ? 15 : 50;
+  const cellSize = 300;
+  const grid = new Map();
+  for (let iter = 0; iter < iterations; iter++) {
+    grid.clear();
+    for (let i = 0; i < n; i++) {
       const a = simNodes[i];
-      for (let j = i + 1; j < simNodes.length; j++) {
-        const b = simNodes[j];
-        const dx = b.x - a.x || 0.1, dy = b.y - a.y || 0.1;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < 90000) {
-          const f = 220 / Math.max(25, d2);
-          a.vx -= dx * f; a.vy -= dy * f;
-          b.vx += dx * f; b.vy += dy * f;
+      const cx = Math.floor(a.x / cellSize);
+      const cy = Math.floor(a.y / cellSize);
+      const key = cx + ',' + cy;
+      let bucket = grid.get(key);
+      if (!bucket) { bucket = []; grid.set(key, bucket); }
+      bucket.push(i);
+    }
+    for (let i = 0; i < n; i++) {
+      const a = simNodes[i];
+      const cx = Math.floor(a.x / cellSize);
+      const cy = Math.floor(a.y / cellSize);
+      let checked = 0;
+      for (let ox = -1; ox <= 1 && checked < 64; ox++) {
+        for (let oy = -1; oy <= 1 && checked < 64; oy++) {
+          const bucket = grid.get((cx + ox) + ',' + (cy + oy));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length && checked < 64; k++) {
+            const j = bucket[k];
+            if (j <= i) continue;
+            checked++;
+            const b = simNodes[j];
+            const dx = b.x - a.x || 0.1, dy = b.y - a.y || 0.1;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < 90000) {
+              const f = 220 / Math.max(25, d2);
+              a.vx -= dx * f; a.vy -= dy * f;
+              b.vx += dx * f; b.vy += dy * f;
+            }
+          }
         }
       }
     }
@@ -676,10 +789,10 @@ function stepPhysics() {
       l.s.vx += fx; l.s.vy += fy;
       l.t.vx -= fx; l.t.vy -= fy;
     });
-    simNodes.forEach(n => {
-      n.x += Math.max(-12, Math.min(12, n.vx));
-      n.y += Math.max(-12, Math.min(12, n.vy));
-      n.vx *= 0.65; n.vy *= 0.65;
+    simNodes.forEach(node => {
+      node.x += Math.max(-12, Math.min(12, node.vx));
+      node.y += Math.max(-12, Math.min(12, node.vy));
+      node.vx *= 0.65; node.vy *= 0.65;
     });
   }
 }
@@ -889,8 +1002,7 @@ export async function writeGraphExport(root: string, data: GraphData, parseError
         [reportPath, reportLines.join('\n')],
         [htmlPath, htmlContent]
     ] as const) {
-        await fs.promises.writeFile(`${file}.tmp`, content, 'utf8');
-        await fs.promises.rename(`${file}.tmp`, file);
+        await publishSnapshot(file, content);
     }
     return { graphPath, reportPath, htmlPath };
 }
