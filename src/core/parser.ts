@@ -94,8 +94,11 @@ export class CodeParser {
 
     /** 지원하는 소스 확장자를 언어 이름으로 변환한다. */
     public static getLanguageFromFile(filePath: string): Language | null {
+        const lowerBase = path.basename(filePath).toLowerCase();
         // 생성된 의존성 잠금 파일의 수천 개 키가 코드 그래프를 채우지 않게 한다.
-        if (['package-lock.json','npm-shrinkwrap.json','pnpm-lock.yaml','yarn.lock'].includes(path.basename(filePath).toLowerCase())) return null;
+        if (['package-lock.json','npm-shrinkwrap.json','pnpm-lock.yaml','yarn.lock'].includes(lowerBase)) return null;
+        // 압축·번들 산출물은 원본 소스가 아니며 수천 개의 단축 심볼로 그래프를 오염시키므로 제외한다.
+        if (/\.(min\.(js|mjs|cjs|css)|bundle\.js|chunk\.js)$/.test(lowerBase)) return null;
         const extension = path.extname(filePath);
         if (extension === '.C' || extension === '.H') return 'cpp';
         return languageByExtension.get(extension.toLowerCase()) || null;
