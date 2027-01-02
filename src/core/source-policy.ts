@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'child_process';
 import ignore, { Ignore } from 'ignore';
 import { DEFAULT_EXCLUDED_FOLDERS } from '../common/config';
@@ -10,6 +11,7 @@ import { GraphData } from '../common/types';
 export const EXTRACTION_VERSION = 'graphify-0.9.128-local-1';
 const POLICY_VERSION = 'source-policy-2';
 const CONFIG_NAME = '.graphifyconfig.json';
+export const SCOPE_NAME = '.graphifyscope.json';
 const DEPENDENCY_DIRS = new Set([...DEFAULT_EXCLUDED_FOLDERS, '.metadata', '.yarn', '.pnpm',
     'site-packages', '__pycache__', '.gradle', '.m2', '.nuget', '.dart_tool', '.pub-cache',
     '.bundle', '.cache', 'bower_components', 'third_party', 'third-party'].map(name => name.toLowerCase()));
@@ -38,6 +40,8 @@ function pathKey(value: string): string {
 
 /** 색인·Watch·캐시 조회가 공유하는 로컬 소스 범위 정책의 단일 소유자다. */
 export class SourcePolicy {
+    public readonly selection?: readonly string[];
+    private readonly selected?: Set<string>;
     public readonly root: string;
     public readonly includeExternal: boolean;
     private readonly config: SourceConfig;
@@ -52,6 +56,18 @@ export class SourcePolicy {
     /** 실제 루트와 검증된 명시적 설정을 읽고 비교용 매처를 준비한다. */
     constructor(root: string) {
         this.root = fs.realpathSync(root);
+        const scopePath = path.join(this.root, SCOPE_NAME);
+        const scope = this.readInput(scopePath);
+        if (!scope && fs.lstatSync(scopePath, { throwIfNoEntry: false })) throw Error(`${SCOPE_NAME}: 유효한 일반 파일이 필요합니다.`);
+        if (scope) {
+            const names = JSON.parse(scope).folders;
+            if (!Array.isArray(names) || !names.length || names.some(name =>
+                typeof name !== 'string' || !name || name === '..' || path.basename(name) !== name)) {
+                throw Error(`${SCOPE_NAME}: 선택한 폴더 목록을 확인하세요.`);
+            }
+            this.selection = names;
+            this.selected = new Set(names.map(pathKey));
+        }
         const raw = this.readInput(path.join(this.root, CONFIG_NAME));
         this.config = raw ? JSON.parse(raw) : {};
         if (!this.config || typeof this.config !== 'object' || Array.isArray(this.config)) throw new Error(`${CONFIG_NAME}: 객체가 필요합니다.`);
@@ -69,6 +85,24 @@ export class SourcePolicy {
         this.includeExternal = this.config.includeExternal ?? false;
         this.includes = ignore({ ignorecase: process.platform === 'win32' }).add(this.config.include || []);
         this.excludes = ignore({ ignorecase: process.platform === 'win32' }).add(this.config.exclude || []);
+    }
+
+    /** 사용자가 확인한 범위만 저장하고 선택 중 외부에서 바뀐 설정은 보존한다. */
+    public saveSelection(folders: string[]): boolean {
+        const file = path.join(this.root, SCOPE_NAME);
+        const previous = this.inputs.get(file);
+        if (!folders.length || folders.some(name => !name || name === '..' || path.basename(name) !== name)) {
+            throw Error('하나 이상의 폴더 또는 루트 파일을 선택하세요.');
+        }
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat ? !stat.isFile() || fs.readFileSync(file, 'utf8') !== previous : previous) {
+            throw Error('범위 설정이 변경되었습니다. 다시 선택하세요.');
+        }
+        if (JSON.stringify(this.selection) === JSON.stringify(folders)) return false;
+        const temp = file + '.' + randomUUID() + '.tmp';
+        fs.writeFileSync(temp, JSON.stringify({ folders }, null, 2) + '\n', { flag: 'wx' });
+        fs.renameSync(temp, file);
+        return true;
     }
 
     /** 무시 파일의 미존재도 기록해 나중에 생성되는 경우를 감지한다. */
@@ -193,13 +227,19 @@ export class SourcePolicy {
     }
 
     /** 경로 경계·명시적 설정·배포 구조·하위 무시 규칙 순서로 포함 여부를 판정한다. */
-    public decide(file: string, isDirectory = false): SourceDecision {
+    public decide(file: string, isDirectory = false, picking = false): SourceDecision {
         const absolute = path.resolve(file);
         const relative = path.relative(this.root, absolute).split(path.sep).join('/');
         /** 제외 근거를 모든 호출자에게 동일한 구조로 전달한다. */
         const reject = (reason: string): SourceDecision => ({ included: false, reason });
         if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) return reject('outside-root');
         const parts = relative.split('/').filter(Boolean);
+        if (pathKey(relative) === SCOPE_NAME) return reject('internal-artifact');
+        // 선택창에서는 이전 선택을 해제해도 기존 제외 규칙은 계속 적용한다.
+        if (!picking && this.selected && parts.length) {
+            const key = parts.length === 1 && !isDirectory ? '.' : pathKey(parts[0]);
+            if (!this.selected.has(key)) return reject('outside-selection');
+        }
         if (parts.some(part => ['.git', '.svn', '.tools', '.graphify', '.mcp'].includes(part.toLowerCase()))) return reject('internal-artifact');
         try {
             if (fs.lstatSync(absolute).isSymbolicLink()) return reject('symlink');
@@ -223,7 +263,8 @@ export class SourcePolicy {
         if (!included && !inSourceRoot && !traverseInclude) {
             if (parts.some(part => DEPENDENCY_DIRS.has(part.toLowerCase())) || /(?:^|\/)(?:node_modules|site-packages)(?:\/|$)/i.test(pathKey(this.root)) || DEPENDENCY_DIRS.has(path.basename(this.root).toLowerCase())) return reject('dependency-directory');
             let directory = this.root;
-            for (let index = 0; index <= parts.length; index++) {
+            // 일반 파일 자체를 배포 폴더로 취급하면 존재할 수 없는 하위 경로를 매번 검사하게 된다.
+            for (let index = 0; index < parts.length || (isDirectory && index === parts.length); index++) {
                 const kind = this.distribution(directory);
                 if (kind && kind !== 'ide-distribution' && kind !== 'unity-project') return reject(kind);
                 if (kind === 'ide-distribution' && (['plugins', 'features', 'configuration', 'p2', 'dropins'].includes((parts[index] || '').toLowerCase())
@@ -261,7 +302,7 @@ export class SourcePolicy {
 
     /** 정책 파일은 제외 영역을 포함해 변경 시 전체 정책을 다시 평가하도록 구분한다. */
     public isPolicyFile(file: string): boolean {
-        return ['.gitignore', '.graphifyignore', CONFIG_NAME].includes(path.basename(file));
+        return file === path.join(this.root, SCOPE_NAME) || ['.gitignore', '.graphifyignore', CONFIG_NAME].includes(path.basename(file));
     }
 
     /** 읽었던 무시·설정 파일의 생성·수정·삭제를 확인해 장기 실행 스냅샷을 무효화한다. */

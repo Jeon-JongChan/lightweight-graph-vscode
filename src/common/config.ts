@@ -19,6 +19,7 @@ export const DEFAULT_EXCLUDED_FOLDERS = [
     '.svn',
     '.tools',
     '.graphify',
+    '.zword',
     '.mcp',
     '.test',
     '.build',

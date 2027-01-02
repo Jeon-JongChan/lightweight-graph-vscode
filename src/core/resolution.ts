@@ -263,6 +263,8 @@ export class RelationResolver {
         ];
         const fileLangCache = new Map<string, Language | null>();
         const emptySymbolSet = new Set<SymbolInfo>();
+        // 동명 후보가 많은 경우에만 집합을 보관해 호출마다 같은 배열을 다시 순회하지 않는다.
+        const sharedMatches = new Map<string, { matches: SymbolInfo[]; matchesSet: Set<SymbolInfo> }>();
         const emptyFileSet = new Set<string>();
 
         for (const relation of ordered) {
@@ -278,10 +280,15 @@ export class RelationResolver {
             const targetName = relation.targetId.slice('unknown::'.length);
             const key = `${family}::${canonicalName(sourceLanguage, targetName)}`;
             const rawMatches = this.byName.get(key);
-            const matches = rawMatches
-                ? (relation.kind === 'call' ? rawMatches.filter(symbol => ['class', 'function', 'method'].includes(symbol.kind)) : rawMatches)
-                : [];
-            const matchesSet = matches.length > 0 ? new Set(matches) : emptySymbolSet;
+            const cacheKey = rawMatches && rawMatches.length >= 16 ? (relation.kind === 'call' ? 'call:' : 'all:') + key : '';
+            let group = cacheKey ? sharedMatches.get(cacheKey) : undefined;
+            if (!group) {
+                const matches = relation.kind === 'call' && rawMatches
+                    ? rawMatches.filter(symbol => ['class', 'function', 'method'].includes(symbol.kind)) : rawMatches || [];
+                group = { matches, matchesSet: matches.length ? new Set(matches) : emptySymbolSet };
+                if (cacheKey) sharedMatches.set(cacheKey, group);
+            }
+            const { matches, matchesSet } = group;
             const namespace = relation.receiver?.startsWith('namespace::') ? relation.receiver.slice('namespace::'.length) : null;
             let binding = !relation.lexicalBinding && (namespace || !relation.receiver)
                 ? this.findBinding(relation.sourceId, namespace || targetName) : null;

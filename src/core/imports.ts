@@ -103,6 +103,17 @@ export class ImportResolver {
         }
 
         const exts = Object.values(languages).flatMap(config => config.extensions);
+        // 이미 색인된 경로만 연결할 수 있다. 복합 확장자도 보존하고 후보 우선순위는 바꾸지 않는다.
+        const suffixes = new Set<string>();
+        const indexNames = new Set<string>();
+        for (const file of knownFiles) {
+            const name = path.basename(file);
+            for (let dot = name.indexOf('.'); dot >= 0; dot = name.indexOf('.', dot + 1)) {
+                suffixes.add(name.slice(dot));
+            }
+            if (name.startsWith('index.') || name.startsWith('__init__.')) indexNames.add(name);
+        }
+        const extensionsByLanguage = new Map<readonly string[], readonly string[]>();
         const tsConfig = this.loadTsConfigAliases();
 
         for (const id of Object.keys(this.data.relations)) {
@@ -120,7 +131,12 @@ export class ImportResolver {
             const sourceFile = rel.sourceId.split('::')[0];
             const language = CodeParser.getLanguageFromFile(sourceFile);
             const analyzer = language ? getLanguageAnalyzer(language) : null;
-            const candidateExts = analyzer?.importExtensions || exts;
+            const extensions = analyzer?.importExtensions || exts;
+            let candidateExts = extensionsByLanguage.get(extensions);
+            if (!candidateExts) {
+                candidateExts = extensions.filter(ext => suffixes.has(ext));
+                extensionsByLanguage.set(extensions, candidateExts);
+            }
 
             // tsconfig.json compilerOptions.paths 및 baseUrl 확장
             for (const [aliasPattern, targetDirs] of analyzer?.family === 'script' ? Object.entries(tsConfig.paths) : []) {
@@ -193,11 +209,11 @@ export class ImportResolver {
                 }
                 if (resolvedTargetId) break;
                 for (const ext of candidateExts) {
-                    if (knownFiles.has(path.join(candidate, 'index' + ext))) {
+                    if (indexNames.has('index' + ext) && knownFiles.has(path.join(candidate, 'index' + ext))) {
                         resolvedTargetId = path.join(candidate, 'index' + ext);
                         break;
                     }
-                    if (knownFiles.has(path.join(candidate, '__init__' + ext))) {
+                    if (indexNames.has('__init__' + ext) && knownFiles.has(path.join(candidate, '__init__' + ext))) {
                         resolvedTargetId = path.join(candidate, '__init__' + ext);
                         break;
                     }

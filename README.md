@@ -82,7 +82,10 @@ VS Code 1.102 or newer is required for the extension. Install Node.js and npm to
 
    (Reload VS Code and open the project folder you want to index.)
 
-4. 상태 표시줄 우측 하단의 **Graph** 버튼을 클릭해 빠른 실행 메뉴에서 **현재 프로젝트 그래프 생성·갱신**을 선택합니다. 변경을 자동 반영하려면 **실시간 감시(Watch) 시작**을 선택합니다.
+4. 상태 표시줄 우측 하단의 **Graph** 버튼에서 **현재 프로젝트 그래프 생성·갱신** 또는 **Watch 켜기·끄기 → 켜기**를 선택합니다. 여러 프로젝트를 열었다면 먼저 프로젝트를 고릅니다.
+   - 프로젝트 바로 아래 폴더를 여러 개 선택할 수 있습니다. 최상위 파일도 필요하면 **루트 직속 파일**을 체크하세요. 취소하거나 아무 항목도 선택하지 않으면 실행하지 않습니다.
+   - 선택은 프로젝트의 `.graphifyscope.json`에 저장됩니다. 생성·Watch·MCP가 같은 범위를 사용하며 기존 제외 규칙도 적용합니다. 새 폴더는 다음 선택에서 추가할 수 있습니다.
+   - 수동 생성 알림과 Watch 상태 표시줄은 최대 500ms에 한 번씩 처리 단계와 파일 수를 표시합니다.
 
    (Click the **Graph** button in the bottom-right status bar and choose **Build/Update Graph** from the quick-actions menu. Choose **Start Watch** to apply changes automatically.)
 

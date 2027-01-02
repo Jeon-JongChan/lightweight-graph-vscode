@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
+import { promises as fs } from 'node:fs';
+import { SCOPE_NAME, SourcePolicy } from '../core/source-policy';
 import { buildProjectIndex, ProjectWatcher, withIndexLock } from '../core/build';
 import { GraphCache } from '../storage/cache';
 import { evictProjectAstCache } from '../storage/index';
@@ -10,7 +12,9 @@ const markerPaths = ['.tools','.graphify','.tools/.graphify',
     ...(['watch','mcp'] as const).flatMap(f=>['.graphify/'+stateName(f),'.tools/.graphify/'+stateName(f)])];
 
 export type MakeMcp = (root:string,signal:AbortSignal)=>Promise<McpEndpoint<vscode.McpServerDefinition>>;
+/** 프로젝트별 그래프 명령과 감시 수명, 상태 표시를 관리한다. */
 export class WorkspaceManager {
+    private readonly progress=new Map<string,string>();
     private readonly lifecycle:ProjectLifecycle<vscode.McpServerDefinition>;
     private readonly watchers=new Map<string,ProjectWatcher>();
     private readonly building=new Set<string>();
@@ -79,31 +83,63 @@ export class WorkspaceManager {
     private requireRoot(root:string){
         if(this.disposed||!vscode.workspace.isTrusted||!this.folders().some(f=>f.uri.fsPath===root))throw Error('선택한 로컬 프로젝트가 더 이상 열려 있지 않습니다.');
     }
+    /** 한 단계만 열어 기존 정책에서 허용한 폴더와 루트 직속 파일을 선택한다. */
+    private async chooseScope(root:string){
+        this.requireRoot(root);
+        const policy=new SourcePolicy(root);
+        const entries=await fs.readdir(policy.root,{withFileTypes:true});
+        const names=entries.filter(e=>e.isDirectory()&&policy.decide(path.join(policy.root,e.name),true,true).included)
+            .map(e=>e.name).sort();
+        if(!names.length&&!policy.selection)return true;
+        const items=['.',...names].map(name=>({
+            label:name==='.'?'$(file) 루트 직속 파일':'$(folder) '+name,
+            name,picked:policy.selection?.includes(name)??false
+        }));
+        const picked=await vscode.window.showQuickPick(items,{canPickMany:true,
+            title:path.basename(root)+' · 그래프 생성 및 Watch 범위',
+            placeHolder:`선택한 항목만 처리합니다. 프로젝트에 선택 저장 (${SCOPE_NAME})`});
+        if(!picked?.length)return false;
+        this.requireRoot(root);
+        if(this.manualBusy.has(root)||this.building.has(root))throw Error('이미 그래프를 생성 중입니다.');
+        if(policy.saveSelection(picked.map(item=>item.name)))this.watchers.get(root)?.cancelPending();
+        return true;
+    }
+    /** 감시를 켤 때만 범위를 확인하고 변경된 범위로 기존 캐시를 다시 맞춘다. */
+    private async applyFeature(root:string,f:Feature,on:boolean){
+        if(f==='watch'&&on&&!(await this.chooseScope(root)))return;
+        this.requireRoot(root);
+        this.lifecycle.set(root,f,on);
+        if(f==='watch'&&on)this.watchers.get(root)?.refreshScope();
+    }
+    /** 감시 중에는 알림을 반복해서 띄우지 않고 상태 표시줄을 갱신한다. */
     private watch(root:string){
         const valid=()=>!this.disposed&&this.watchers.get(root)===w;
         const w=new ProjectWatcher(root,this.context.extensionPath,{
             allowExternalOnly:true,
+            onProgress:message=>{if(valid()){this.progress.set(root,message);this.updateStatus();}},
             onRebuildStart:()=>{if(valid()){this.building.add(root);this.updateStatus();}},
-            onRebuildDone:r=>{if(valid()){this.building.delete(root);this.summaries.set(root,r.parseErrorFiles.length?'구문 경고':'준비');this.updateStatus();}},
-            onRebuildError:e=>{if(valid()){this.building.delete(root);this.output.appendLine(root+': '+String(e));this.updateStatus();}},
+            onRebuildDone:r=>{if(valid()){this.progress.delete(root);this.building.delete(root);this.summaries.set(root,r.parseErrorFiles.length?'구문 경고':'준비');this.updateStatus();}},
+            onRebuildError:e=>{if(valid()){this.progress.delete(root);this.building.delete(root);this.output.appendLine(root+': '+String(e));this.updateStatus();}},
             onWatchError:e=>{if(valid()){this.output.appendLine(root+' (파일 감시 제한): '+String(e));this.updateStatus();}}
         });
         this.watchers.set(root,w);
         w.start();
-        return {dispose:()=>{this.watchers.delete(root);this.building.delete(root);w.stop();}};
+        return {dispose:()=>{this.progress.delete(root);this.watchers.delete(root);this.building.delete(root);w.stop();}};
     }
     public definitions(){return !this.disposed&&vscode.workspace.isTrusted?this.lifecycle.definitions(this.folders().map(f=>f.uri.fsPath)):[];}
     public async setFeature(f:Feature,on?:boolean){
         try{this.refresh();const root=await this.selectRoot(true);if(!root)return;this.requireRoot(root);this.refresh();
             const state=this.lifecycle.status(root,f);
-            this.lifecycle.set(root,f,on??(state==='off'||state==='error'));
+            await this.applyFeature(root,f,on??(state==='off'||state==='error'));
         }catch(e){void vscode.window.showErrorMessage('Graph MCP: '+String(e));}
     }
     public async buildIndex(){await this.indexOp(false);}
     public async clearCache(){await this.indexOp(true);}
     private async indexOp(clear:boolean){
         let root:string|undefined,locked=false;
-        try{root=await this.selectRoot();if(!root)return;this.requireRoot(root);
+        try{root=await this.selectRoot(!clear);if(!root)return;this.requireRoot(root);
+            if(!clear&&!(await this.chooseScope(root)))return;
+            this.requireRoot(root);
             if(this.manualBusy.has(root)||this.building.has(root))throw Error('이미 그래프를 생성 중입니다.');
             this.manualBusy.add(root);locked=true;this.updateStatus();
             if(clear){
@@ -112,7 +148,10 @@ export class WorkspaceManager {
                 await withIndexLock(root,()=>cache.clear());this.summaries.set(root,'초기화');
             }else{
                 const selected=root;this.watchers.get(root)?.cancelPending();
-                const r=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'Graph MCP: '+path.basename(root)},()=>{this.requireRoot(selected);return buildProjectIndex(selected,this.context.extensionPath);});
+                const r=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'Graph MCP: '+path.basename(root)},progress=>{
+                    this.requireRoot(selected);
+                    return buildProjectIndex(selected,this.context.extensionPath,message=>progress.report({message}));
+                });
                 this.summaries.set(root,r.parseErrorFiles.length?'구문 경고':'준비');
                 const msg='Graph MCP: '+r.filesIndexed+'개 파일, '+r.symbolsCount+'개 심볼, 건너뜀 '+r.filesSkipped+'개, 구문 경고 '+r.parseErrorFiles.length+'개.';
                 if(r.parseErrorFiles.length)void vscode.window.showWarningMessage(msg);else void vscode.window.showInformationMessage(msg);
@@ -126,7 +165,7 @@ export class WorkspaceManager {
             const label=intent==='project'?'끄기 · 다음에도 끈 상태 유지':intent==='unsaved-stop'?'끄기 · 중지 설정 저장 다시 시도':'끄기 · 현재 창';
             const list=[{label:'켜기',on:true},{label,on:false}];
             const item=await vscode.window.showQuickPick(list,{placeHolder:path.basename(root)+' · '+f.toUpperCase()+' ('+this.view(root,f)+')'});
-            if(item){this.requireRoot(root);this.lifecycle.set(root,f,item.on);}
+            if(item)await this.applyFeature(root,f,item.on);
         }catch(e){void vscode.window.showErrorMessage('Graph MCP: '+String(e));}
     }
     public view(root:string,f:Feature){
@@ -143,6 +182,11 @@ export class WorkspaceManager {
         if(this.disposed)return;
         const folders=this.folders(), root=(this.active()??(folders.length===1?folders[0]:undefined))?.uri.fsPath;
         if(!vscode.workspace.isTrusted)this.bar.text='$(lock) Graph: 신뢰 필요';
+        else if(root&&this.progress.has(root))this.bar.text='$(sync~spin) Graph: '+this.progress.get(root);
+        else if(this.progress.size){
+            const [project,message]=this.progress.entries().next().value!;
+            this.bar.text='$(sync~spin) '+path.basename(project)+' · '+message;
+        }
         else if(root)this.bar.text='$(type-hierarchy) Graph: '+(this.building.has(root)||this.manualBusy.has(root)?'생성 중 · ':'')+'Watch '+this.view(root,'watch')+' · MCP '+this.view(root,'mcp');
         else {
             const watch=folders.filter(f=>this.lifecycle.status(f.uri.fsPath,'watch')==='running').length;

@@ -5,7 +5,7 @@ import { GraphWorkspaceStore } from '../storage/cache';
 import { MAX_FILE_SIZE_BYTES } from '../common/config';
 import { CodeParser } from './parser';
 import { writeGraphExport } from '../storage/export';
-import { SourcePolicy } from './source-policy';
+import { SCOPE_NAME, SourcePolicy } from './source-policy';
 
 /** `.graphifyignore`의 단일 무시 규칙을 표현한다. */
 interface IgnoreRule {
@@ -113,6 +113,7 @@ export type WatchMode = 'off' | 'fs' | 'external-only' | 'error';
 
 /** 실시간 감시(Watch) 동작 옵션이다. */
 export interface WatchOptions {
+    onProgress?: ReportProgress;
     debounceMs?: number;
     allowExternalOnly?: boolean;
     onRebuildStart?: (changedFiles: string[]) => void;
@@ -126,11 +127,29 @@ export async function withIndexLock<T>(root: string, action: () => Promise<T>): 
     return new GraphWorkspaceStore(root).withLock(action);
 }
 
+/** 전체 파일 수를 미리 조사하지 않고 현재 단계와 처리 건수를 전달한다. */
+type ReportProgress = (message: string) => void;
+
+/** 갱신 시점에만 메시지를 만들고 확장 호스트가 대기 중인 이벤트를 처리하도록 한다. */
+function progressReporter(report?: ReportProgress) {
+    let next = 0;
+    /** 순회와 저장 단계가 하나의 갱신 주기를 공유한다. */
+    return (phase: string, indexed: number, reused: number, skipped: number) => {
+        if (!report) return;
+        const now = performance.now();
+        if (now < next) return;
+        next = now + 500;
+        report(`${phase} · 색인 ${indexed}개 (재사용 ${reused}개) · 건너뜀 ${skipped}개`);
+        return new Promise<void>(resolve => setImmediate(resolve));
+    };
+}
+
 /** 잠금 내부에서 SourcePolicy와 디스크 스탬프를 사용해 프로젝트를 증분·전체 색인한다. */
-async function buildProjectIndexLocked(root: string, extensionPath: string) {
+async function buildProjectIndexLocked(root: string, extensionPath: string, progress = progressReporter()) {
     const policy = new SourcePolicy(root);
     const index = new GraphIndex(root, extensionPath, policy);
     // 기존 디스크 캐시를 읽어 변경되지 않은 파일의 디스크 읽기·WASM 재파싱을 생략한다.
+    await progress('캐시 준비', 0, 0, 0);
     await index.initialize(true);
     const seenFiles = new Set<string>();
     const excludedByReason: Record<string, number> = {};
@@ -144,6 +163,8 @@ async function buildProjectIndexLocked(root: string, extensionPath: string) {
     async function visit(directory: string): Promise<void> {
         const entries = await fs.promises.readdir(directory, { withFileTypes: true });
         for (const entry of entries) {
+            const pause = progress('파일 처리', filesIndexed, filesReused, filesSkipped);
+            if (pause) await pause;
             const file = path.join(directory, entry.name);
             const relPosix = path.relative(root, file).split(path.sep).join('/');
             const decision = policy.decide(file, entry.isDirectory());
@@ -181,10 +202,12 @@ async function buildProjectIndexLocked(root: string, extensionPath: string) {
     try {
         await visit(root);
         const filesRemoved = index.pruneRemovedFiles(seenFiles);
+        await progress('관계 분석', filesIndexed, filesReused, filesSkipped);
         // 전체 심볼이 모인 뒤 해석해야 순회 순서가 외부 호출 대상을 결정하지 않는다.
         index.resolveRelations();
         const data = index.getGraphData();
         const parseErrorFiles = index.getParseErrorFiles();
+        await progress('그래프 저장', filesIndexed, filesReused, filesSkipped);
         const exports = await writeGraphExport(root, data, parseErrorFiles.length);
         await index.saveCache();
         return {
@@ -208,34 +231,39 @@ async function buildProjectIndexLocked(root: string, extensionPath: string) {
 }
 
 /** 지원 파일만 순회하되 기존 디스크 캐시 스탬프가 일치하는 파일은 재사용해 증분 색인한다. */
-export async function buildProjectIndex(root: string, extensionPath: string) {
+export async function buildProjectIndex(root: string, extensionPath: string, report?: ReportProgress) {
     if (!path.isAbsolute(root)) throw new Error('프로젝트 절대 경로가 필요합니다.');
     root = fs.realpathSync(root);
-    return withIndexLock(root, () => buildProjectIndexLocked(root, extensionPath));
+    return withIndexLock(root, () => buildProjectIndexLocked(root, extensionPath, progressReporter(report)));
 }
 
 /** 변경된 파일 목록만 증분 갱신하고, 디렉터리·정책 변경·캐시 누락 등 범위를 확정할 수 없으면 전체 생성으로 복구한다. */
-export async function updateProjectIndex(root: string, extensionPath: string, changedFiles: string[]) {
+export async function updateProjectIndex(root: string, extensionPath: string, changedFiles: string[], report?: ReportProgress) {
     if (!path.isAbsolute(root)) throw new Error('프로젝트 절대 경로가 필요합니다.');
     root = fs.realpathSync(root);
     return withIndexLock(root, async () => {
+        const progress = progressReporter(report);
+        /** 전체 순회로 전환해도 직전 갱신 시간을 유지한다. */
+        const rebuild = () => buildProjectIndexLocked(root, extensionPath, progress);
         if (!changedFiles.length) {
-            return buildProjectIndexLocked(root, extensionPath);
+            return rebuild();
         }
 
         const policy = new SourcePolicy(root);
         const uniqueTargets = [...new Set(changedFiles.map(f => path.resolve(f)))];
         const fileOps: Array<{ file: string; kind: 'update' | 'remove'; stat?: fs.Stats }> = [];
-        for (const target of uniqueTargets) {
+        for (const [position, target] of uniqueTargets.entries()) {
+            const pause = progress(`변경 확인 ${position}/${uniqueTargets.length}`, 0, 0, 0);
+            if (pause) await pause;
             const rel = path.relative(root, target);
             if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
             if (policy.isPolicyFile(target)) {
-                return buildProjectIndexLocked(root, extensionPath);
+                return rebuild();
             }
             try {
                 const stat = fs.lstatSync(target);
                 if (stat.isDirectory() || stat.isSymbolicLink()) {
-                    return buildProjectIndexLocked(root, extensionPath);
+                    return rebuild();
                 }
                 if (!policy.decide(target, false).included) {
                     fileOps.push({ file: target, kind: 'remove' });
@@ -250,34 +278,36 @@ export async function updateProjectIndex(root: string, extensionPath: string, ch
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
                     if (!CodeParser.getLanguageFromFile(target)) {
-                        return buildProjectIndexLocked(root, extensionPath);
+                        return rebuild();
                     }
                     fileOps.push({ file: target, kind: 'remove' });
                 } else {
-                    return buildProjectIndexLocked(root, extensionPath);
+                    return rebuild();
                 }
             }
         }
 
         if (fileOps.length === 0) {
-            return buildProjectIndexLocked(root, extensionPath);
+            return rebuild();
         }
 
         const existingCache = await new GraphWorkspaceStore(root).load();
         if (!existingCache || !existingCache.extractedRelations) {
-            return buildProjectIndexLocked(root, extensionPath);
+            return rebuild();
         }
 
         const index = new GraphIndex(root, extensionPath, policy);
         try {
             await index.initialize(true);
             if (!index.hasLoadedCache()) {
-                return buildProjectIndexLocked(root, extensionPath);
+                return rebuild();
             }
             let filesParsed = 0;
             let filesRemoved = 0;
             let filesSkipped = 0;
             for (const op of fileOps) {
+                const pause = progress('변경 반영', filesParsed, 0, filesSkipped);
+                if (pause) await pause;
                 if (op.kind === 'update') {
                     await index.updateFile(op.file, true, op.stat);
                     filesParsed++;
@@ -287,9 +317,11 @@ export async function updateProjectIndex(root: string, extensionPath: string, ch
                     filesSkipped++;
                 }
             }
+            await progress('관계 분석', filesParsed, 0, filesSkipped);
             index.resolveRelations();
             const data = index.getGraphData();
             const parseErrorFiles = index.getParseErrorFiles();
+            await progress('그래프 저장', filesParsed, 0, filesSkipped);
             const exports = await writeGraphExport(root, data, parseErrorFiles.length);
             await index.saveCache();
             const filesIndexed = (data.files || []).length;
@@ -360,7 +392,9 @@ export class ProjectWatcher {
             exists = false;
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
         }
-        if (!policy.decide(resolved, isDir).included) return false;
+        // 삭제된 최상위 폴더는 파일로 판정하면 루트 직속 파일 선택에 가려질 수 있다.
+        if (!policy.decide(resolved, isDir).included &&
+            (exists || path.dirname(resolved) !== this.realRoot || !policy.decide(resolved, true).included)) return false;
         if (CodeParser.getLanguageFromFile(resolved)) return true;
         // 삭제·이름 변경 뒤에는 확장자로 폴더를 구별할 수 없으므로 재색인한다.
         return isDir || !exists;
@@ -420,6 +454,11 @@ export class ProjectWatcher {
         }, this.debounceMs);
     }
 
+    /** 감시 시작 시 선택 범위에 맞게 기존 캐시를 갱신한다. */
+    public refreshScope(): void {
+        this.notifyFileChanged(path.join(this.realRoot, SCOPE_NAME));
+    }
+
     /** 진행 중인 생성과 대기 중인 변경 사항을 순차 처리한다. */
     private async runRebuildLoop(): Promise<void> {
         if (this.building) {
@@ -435,7 +474,7 @@ export class ProjectWatcher {
                 if (!this.active) break;
                 this.options.onRebuildStart?.(batch);
                 try {
-                    const result = await updateProjectIndex(this.realRoot, this.extensionPath, batch);
+                    const result = await updateProjectIndex(this.realRoot, this.extensionPath, batch, this.options.onProgress);
                     this.options.onRebuildDone?.(result);
                 } catch (error) {
                     // 수동 빌드나 외부 MCP가 잠금을 보유 중이면 오류 대신 다음 디바운스 주기로 재예약한다.

@@ -4,7 +4,7 @@
   "displayName": "Lightweight Graph MCP",
   "icon": "resources/icon.png",
   "description": "Lightweight Code Graph MCP for VS Code, Antigravity & Codex",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "license": "MIT",
   "repository": {
     "type": "git",
